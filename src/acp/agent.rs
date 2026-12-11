@@ -33,6 +33,7 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{ByteStreams, Client};
+use base64::Engine as _;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -41,6 +42,7 @@ use tokio_util::task::TaskTracker;
 use crate::config::mcp::McpServerConfig;
 use crate::config::{Config, ReasoningEffortConfig};
 use crate::mcp::elicitation::Answerer;
+use crate::protocol::ServerMessage;
 use crate::session::cache_keepalive::{KeepaliveHandle, WaitKind};
 use crate::session::cancellation::SessionCancellation;
 use crate::session::chat::session::commands::CopyScope;
@@ -49,7 +51,6 @@ use crate::session::chat::session::{
 	setup_system_prompt_and_cache, ChatSession, GenericSessionArgs,
 };
 use crate::session::output::{OutputMode, WebSocketSink};
-use crate::websocket::ServerMessage;
 use crate::{log_debug, log_error, log_info};
 
 /// The one auth method we advertise: the `octomind login` device flow, driven
@@ -140,13 +141,18 @@ async fn map_prompt_content(blocks: &[ContentBlock], cwd: &Path, max_tokens: usi
 	for block in blocks {
 		match block {
 			ContentBlock::Text(text) => text_parts.push(text.text.clone()),
-			ContentBlock::Image(image) => images.push(crate::session::image::ImageAttachment {
-				data: crate::session::image::ImageData::Base64(image.data.clone()),
-				media_type: image.mime_type.clone(),
-				source_type: crate::session::image::SourceType::Url,
-				dimensions: None,
-				size_bytes: None,
-			}),
+			ContentBlock::Image(image) => {
+				// Decoded only to read the header: the sent size is what the token
+				// estimate prices. A header we cannot read keeps the cap estimate.
+				let bytes = base64::engine::general_purpose::STANDARD.decode(&image.data).ok();
+				images.push(crate::session::image::ImageAttachment {
+					data: crate::session::image::ImageData::Base64(image.data.clone()),
+					media_type: image.mime_type.clone(),
+					source_type: crate::session::image::SourceType::Url,
+					dimensions: bytes.as_deref().and_then(crate::session::image::dimensions_from_bytes),
+					size_bytes: bytes.as_deref().map(|bytes| bytes.len() as u64),
+				})
+			}
 			ContentBlock::Resource(resource) => match &resource.resource {
 				EmbeddedResourceResource::TextResourceContents(text) => {
 					text_parts.push(inline_resource(&text.uri, &text.text, &mut remaining_tokens, false));
@@ -214,6 +220,8 @@ pub struct OctomindAgent {
 	pending_resume_recent: RefCell<bool>,
 	/// Model override applied to every session (new and loaded).
 	model: Option<String>,
+	/// Reasoning effort override applied to every session (new and loaded).
+	reasoning_effort: Option<crate::config::ReasoningEffortConfig>,
 	/// Read-only and copy flags of every session this process creates.
 	mode: crate::session::context::SessionMode,
 	/// Set when the role failed to start; every session request answers with it.
@@ -237,6 +245,7 @@ impl OctomindAgent {
 			pending_resume: RefCell::new(options.resume),
 			pending_resume_recent: RefCell::new(options.resume_recent),
 			model: options.model,
+			reasoning_effort: options.reasoning_effort,
 			mode: options.mode,
 			startup_error: options.startup_error,
 			elicitation_support: Cell::new(ElicitationSupport::default()),
@@ -247,24 +256,42 @@ impl OctomindAgent {
 	/// disconnects — an ACP session lives as long as the editor keeps us open, so
 	/// that disconnect is its only real end boundary.
 	///
-	/// Per-tool counters are process-wide, so in the rare multi-session ACP
-	/// process they all land on whichever session is written first. Totals stay
-	/// correct; the per-session split does not.
+	/// Each row has what was counted under its session's id. An agent process ends
+	/// with its sessions, so its last row is the process's: it also takes what was
+	/// counted outside any session. A hosted agent leaves that to its host's row.
 	pub fn record_telemetry(&self) {
 		let (sandbox, mcp_servers) = {
 			let config = self.config.borrow();
 			(config.sandbox, config.mcp.servers.len() as u32)
 		};
-		for (chat_session, _) in self.sessions.borrow().values() {
+		let sessions = self.sessions.borrow();
+		let process_row = (!super::hosted::on_agent_thread()).then(|| sessions.len().saturating_sub(1));
+		for (index, (session_id, (chat_session, _))) in sessions.iter().enumerate() {
 			crate::telemetry::record_session(crate::telemetry::SessionEnd {
 				kind: "acp",
-				outcome: "ok",
-				error_kind: "",
-				resumed: false,
+				failure: None,
+				spending_stop: chat_session.spending_stop.is_some(),
+				resumed: chat_session.was_resumed,
 				sandbox,
 				mcp_servers,
 				info: &chat_session.session.info,
+				scope: if process_row == Some(index) {
+					crate::telemetry::SessionScope::Process { since: None }
+				} else {
+					crate::telemetry::SessionScope::Served {
+						session_id,
+						since: chat_session.loaded_at,
+					}
+				},
 			});
+		}
+	}
+
+	/// Stop whatever each session is running. A hosted agent calls this when it ends:
+	/// the process lives on, and work a session started on another thread would too.
+	pub(super) fn cancel_sessions(&self) {
+		for cancellation in self.cancellations.borrow().values() {
+			cancellation.shutdown();
 		}
 	}
 
@@ -379,6 +406,7 @@ impl OctomindAgent {
 			resume: self.pending_resume.borrow_mut().take(),
 			resume_recent: std::mem::replace(&mut *self.pending_resume_recent.borrow_mut(), false),
 			model: self.model.clone(),
+			reasoning_effort: self.reasoning_effort,
 			readonly: self.mode.readonly,
 			..Default::default()
 		}
@@ -391,9 +419,21 @@ impl OctomindAgent {
 			role: self.role.clone(),
 			mode: "websocket".into(),
 			model: self.model.clone(),
+			reasoning_effort: self.reasoning_effort,
 			readonly: self.mode.readonly,
 			..Default::default()
 		}
+	}
+}
+
+/// Run `work` under the session id `scope` when there is one. A hosted agent knows the
+/// id of its session before the session exists (see [`super::hosted`]), and what is set
+/// up first — the role's tool map, the session's directory — is kept by session id. Left
+/// outside a session, it would land in the process-wide state of the host.
+async fn in_scope<T>(scope: Option<&String>, work: impl std::future::Future<Output = T>) -> T {
+	match scope {
+		Some(scope) => crate::session::context::with_session_id(scope.clone(), work).await,
+		None => work.await,
 	}
 }
 
@@ -435,6 +475,7 @@ fn build_config_with_injected_servers(base_config: &Config, role: &str, servers:
 
 fn usage_notification(session: &mut ChatSession, session_id: &str) -> SessionNotification {
 	let usage = crate::session::chat::response::session_cost_payload(session, session_id.to_owned());
+	let model = session.session.info.model.clone();
 	let mut meta = serde_json::Map::new();
 	meta.insert(
 		"octomind.usage".to_owned(),
@@ -447,6 +488,7 @@ fn usage_notification(session: &mut ChatSession, session_id: &str) -> SessionNot
 			"cache_write_tokens": usage.cache_write_tokens,
 			"reasoning_tokens": usage.reasoning_tokens,
 			"supervisor_accounting": usage.supervisor_accounting,
+			"model": model,
 		}),
 	);
 	SessionNotification::new(
@@ -471,10 +513,11 @@ const PATH_KEYS: &[&str] = &["path", "file", "filepath", "file_path", "filename"
 const PATH_LIST_KEYS: &[&str] = &["paths", "files"];
 /// Parameter names for a line in that file.
 const LINE_KEYS: &[&str] = &["line", "start_line", "startLine", "offset", "line_number", "lineNumber"];
-/// Parameter names for the text an edit removes.
-const OLD_TEXT_KEYS: &[&str] = &["old_text", "old_string"];
-/// Parameter names for the text an edit puts in its place.
-const NEW_TEXT_KEYS: &[&str] = &["new_text", "new_string"];
+/// Parameter names for the text an edit removes. `old_text` is octofs's name before its
+/// 2026-12 rename to `old_str`: deprecated, kept for servers and sessions that still send it.
+const OLD_TEXT_KEYS: &[&str] = &["old_str", "old_string", "old_text"];
+/// Parameter names for the text an edit puts in its place; `new_text` is deprecated the same way.
+const NEW_TEXT_KEYS: &[&str] = &["new_str", "new_string", "new_text"];
 
 /// ACP `ToolKind` of one call, from metadata the runtime already holds: the
 /// command shape read off the tool's schema and its MCP `readOnlyHint`. No
@@ -577,7 +620,7 @@ fn edit_diffs(params: &serde_json::Value, session_id: &str) -> Vec<ToolCallConte
 /// the client what the call is (`kind`), which files it works on (`locations`)
 /// and, for an edit, what changes (`content`). The diff comes from the input:
 /// a tool result is the tool's own report, not the text it wrote.
-fn tool_call_for(tool_use: &crate::websocket::ToolUsePayload) -> ToolCall {
+fn tool_call_for(tool_use: &crate::protocol::ToolUsePayload) -> ToolCall {
 	let locations = extract_locations(&tool_use.params, &tool_use.session_id);
 	let kind = tool_kind(&tool_use.tool, !locations.is_empty());
 	let content = if kind == ToolKind::Edit {
@@ -786,10 +829,7 @@ fn build_available_commands() -> Vec<AvailableCommand> {
 	// the handlers accept.
 	let copy_hint = format!("[{}]", CopyScope::ALL.map(CopyScope::name).join("|"));
 	let effort_hint = format!("[{}]", ReasoningEffortConfig::ALL.map(|level| level.as_str()).join("|"));
-	let context_hint = format!(
-		"[{}]",
-		crate::session::chat_helper::CommandCompleter::get_context_filters().join("|")
-	);
+	let context_hint = format!("[{}]", crate::session::chat::context_filters().join("|"));
 
 	vec![
 		AvailableCommand::new("help", "Show available commands"),
@@ -1123,10 +1163,13 @@ impl OctomindAgent {
 impl OctomindAgent {
 	async fn initialize(&self, args: InitializeRequest) -> agent_client_protocol::Result<InitializeResponse> {
 		log_debug!("ACP: initialize from {:?}", args.client_info);
-		if args
-			.client_info
-			.as_ref()
-			.is_some_and(|client| client.name == crate::acp::driver::AGENT_CLIENT_NAME)
+		// A hosted agent runs in its host's process, which this flag would mark as
+		// delegated too; its own sessions are delegated by being hosted.
+		if !super::hosted::on_agent_thread()
+			&& args
+				.client_info
+				.as_ref()
+				.is_some_and(|client| client.name == crate::acp::driver::AGENT_CLIENT_NAME)
 		{
 			crate::agent::inputs::set_process_delegated();
 		}
@@ -1216,17 +1259,24 @@ impl OctomindAgent {
 		// Start any newly injected servers and register their tools in the tool map.
 		// initialize_mcp_for_role is idempotent: already-running servers and already-registered
 		// tools are skipped via config-hash and is_server_already_running_with_config checks.
-		crate::mcp::initialize_mcp_for_role(&self.role, &config_snapshot)
-			.await
-			.map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
+		let scope = super::hosted::scope();
+		in_scope(
+			scope.as_ref(),
+			crate::mcp::initialize_mcp_for_role(&self.role, &config_snapshot),
+		)
+		.await
+		.map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
 
 		let session_args = self.build_new_session_args();
-		let (mut chat_session, config_for_role, session_role, _, _) =
-			setup_and_initialize_session(&session_args, &config_snapshot, false)
-				.await
-				.map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
+		let (mut chat_session, config_for_role, session_role, _, _) = in_scope(
+			scope.as_ref(),
+			setup_and_initialize_session(&session_args, &config_snapshot, false),
+		)
+		.await
+		.map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
 
 		let session_id = chat_session.session.info.name.clone();
+		super::hosted::adopt_session(&session_id);
 		if let Some(grant) = delegation_grant {
 			let grant = uuid::Uuid::parse_str(&grant)
 				.map_err(|error| agent_client_protocol::Error::invalid_params().data(error.to_string()))?;
@@ -1238,16 +1288,23 @@ impl OctomindAgent {
 		}
 		// Session-scoped services (inbox, job manager, skill pool, mode) come up before anything
 		// reads the session's tools, so they never see a session whose mode is not recorded yet.
-		let role_for_pool = self.role.clone();
+		let role_for_pool = session_role.clone();
 		// The session's own flag covers both `acp --readonly` and a stored read-only session.
 		let mode = crate::session::context::SessionMode {
 			readonly: chat_session.session.info.readonly,
 			copy: self.mode.copy,
 		};
-		crate::session::context::with_session_id(session_id.clone(), async move {
+		crate::session::context::with_session_id(session_id.clone(), async {
 			crate::session::context::init_session_services(&role_for_pool, mode);
+			// The tools were mapped for the agent's role, under the scope when hosted. A
+			// session that came out with another role or another id maps them again.
+			if role_for_pool != self.role || scope.as_ref().is_some_and(|scope| *scope != session_id) {
+				crate::mcp::initialize_mcp_for_role(&role_for_pool, &config_for_role).await?;
+			}
+			Ok::<_, anyhow::Error>(())
 		})
-		.await;
+		.await
+		.map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
 		// Plugins connect before the system prompt is built: its status-line
 		// instruction lists the fields they registered, read in the session's scope.
 		crate::plugins::lifecycle::connect(
@@ -1382,7 +1439,7 @@ impl OctomindAgent {
 					.entry(session_id.clone())
 					.or_default()
 					.new_operation();
-				let config_for_role = self.config.borrow().get_merged_config_for_role(&self.role);
+				let config_for_role = self.config.borrow().get_merged_config_for_role(&chat_session.role);
 				let status_text = match crate::session::chat::session::commands::handle_done(
 					&mut chat_session,
 					&config_for_role,
@@ -1552,7 +1609,7 @@ impl OctomindAgent {
 				)));
 			}
 
-			let config_for_role = self.config.borrow().get_merged_config_for_role(&self.role);
+			let config_for_role = self.config.borrow().get_merged_config_for_role(&chat_session.role);
 
 			// The wait for this prompt is over; fold the keepalive's ping costs in before
 			// the next AI turn starts.
@@ -1692,6 +1749,10 @@ impl OctomindAgent {
 			// session is permanently lost from self.sessions and every subsequent
 			// prompt to this session_id fails with "session not found".
 			let first_message_processed = !chat_session.session.messages.is_empty();
+			// Skill rules match every prompt, as in the CLI loops. The brief of a `tap` child
+			// arrives here: without this a delegated agent works without its own skills.
+			crate::mcp::runtime::skill_auto::run_activation(&input, &session_cwd, &mut chat_session, &config_for_role)
+				.await;
 			let pipe_result = run_pipe_if_enabled(&input, &self.role, first_message_processed).await;
 			let processed_input = match pipe_result {
 				Ok(v) => v,
@@ -2003,30 +2064,44 @@ impl OctomindAgent {
 				.data("Authored roles cannot accept injected MCP servers"));
 		}
 		let config_snapshot = build_config_with_injected_servers(&self.config.borrow(), &self.role, &args.mcp_servers);
-		crate::mcp::initialize_mcp_for_role(&self.role, &config_snapshot)
-			.await
-			.map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
+		// The client names the session it wants, so a hosted agent sets it up under that id.
+		let scope = super::hosted::scope().map(|_| session_id.clone());
+		in_scope(
+			scope.as_ref(),
+			crate::mcp::initialize_mcp_for_role(&self.role, &config_snapshot),
+		)
+		.await
+		.map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
 
 		// Resume the existing session from disk by its ID
 		let session_args = self.build_load_session_args(session_id.clone());
-		let (mut chat_session, config_for_role, session_role, _, _) =
-			setup_and_initialize_session(&session_args, &config_snapshot, false)
-				.await
-				.map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
+		let (mut chat_session, config_for_role, session_role, _, _) = in_scope(
+			scope.as_ref(),
+			setup_and_initialize_session(&session_args, &config_snapshot, false),
+		)
+		.await
+		.map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
 
 		let actual_session_id = chat_session.session.info.name.clone();
+		super::hosted::adopt_session(&actual_session_id);
 		// Session-scoped services (inbox, job manager, skill pool, mode) come up before anything
 		// reads the session's tools, so they never see a session whose mode is not recorded yet.
-		let role_for_pool = self.role.clone();
+		let role_for_pool = session_role.clone();
 		// The session's own flag covers both `acp --readonly` and a stored read-only session.
 		let mode = crate::session::context::SessionMode {
 			readonly: chat_session.session.info.readonly,
 			copy: self.mode.copy,
 		};
-		crate::session::context::with_session_id(actual_session_id.clone(), async move {
+		crate::session::context::with_session_id(actual_session_id.clone(), async {
 			crate::session::context::init_session_services(&role_for_pool, mode);
+			// As in `new_session`: another role or another id than set up for maps the tools again.
+			if role_for_pool != self.role || scope.as_ref().is_some_and(|scope| *scope != actual_session_id) {
+				crate::mcp::initialize_mcp_for_role(&role_for_pool, &config_for_role).await?;
+			}
+			Ok::<_, anyhow::Error>(())
 		})
-		.await;
+		.await
+		.map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
 		// Plugins connect before the system prompt is rebuilt: its status-line
 		// instruction lists the fields they registered, read in the session's scope.
 		crate::plugins::lifecycle::connect(
@@ -2227,10 +2302,14 @@ where
 	}))
 }
 
-/// Build and run the ACP agent over stdio until the client disconnects.
-pub(super) async fn serve(config: Config, role: String, options: crate::acp::AcpRunOptions) -> anyhow::Result<()> {
-	let agent = Rc::new(OctomindAgent::new(config, role, options));
-
+/// Serve `agent` to the one client at the other end of `outgoing` and `incoming`, until
+/// that client closes its end: stdio for an `octomind acp` process, an in-memory pipe
+/// for an agent hosted by the process that drives it.
+pub(super) async fn serve<W, R>(agent: Rc<OctomindAgent>, outgoing: W, incoming: R) -> anyhow::Result<()>
+where
+	W: tokio::io::AsyncWrite + Send + 'static,
+	R: tokio::io::AsyncRead + Send + 'static,
+{
 	let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Command>();
 	tokio::task::spawn_local(run_actor(Rc::clone(&agent), cmd_rx));
 
@@ -2239,7 +2318,7 @@ pub(super) async fn serve(config: Config, role: String, options: crate::acp::Acp
 	// not drop those replies.
 	let in_flight = TaskTracker::new();
 
-	let transport = ByteStreams::new(tokio::io::stdout().compat_write(), tokio::io::stdin().compat());
+	let transport = ByteStreams::new(outgoing.compat_write(), incoming.compat());
 
 	let result = agent_client_protocol::Agent
 		.v1()

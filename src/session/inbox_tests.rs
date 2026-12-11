@@ -83,6 +83,66 @@ async fn test_inbox_message_display_metadata() {
 	display_injected_input(&schedule_msg("report\n\n## Heading\n\n- item"), &config);
 }
 
+#[test]
+fn job_display_keeps_output_and_status_without_the_envelope() {
+	let body = "# Result\n\n```xml\n</background_job>\n```";
+	for (source, open, label) in [
+		(
+			InboxSource::BackgroundJob { id: "j".into() },
+			"<background_job task=\"j\">",
+			"job j",
+		),
+		(
+			InboxSource::BackgroundJob { id: "j".into() },
+			"<background_job task=\"j\" is_error=\"true\">",
+			"job j · failed",
+		),
+		(
+			InboxSource::BackgroundJobStatus { id: "j".into() },
+			"<background_job resource=\"j\" state=\"status_check\" elapsed_secs=\"42\">",
+			"job j · pending (42s)",
+		),
+	] {
+		let msg = InboxMessage {
+			source,
+			content: crate::session::background_jobs::delivery_message(open, body),
+		};
+		assert_eq!(injection_display(&msg), (label.into(), body));
+	}
+}
+
+#[test]
+fn only_runtime_owned_complete_envelopes_are_unwrapped() {
+	let body = "## Findings\n\n<example>keep this</example>";
+	for (source, open, close) in [
+		(
+			InboxSource::Skill { name: "docs".into() },
+			"<skill name=\"docs\" description=\"Report\">",
+			"</skill>",
+		),
+		(
+			InboxSource::SkillValidator { name: "docs".into() },
+			"<validation skill=\"docs\">",
+			"</validation>",
+		),
+		(
+			InboxSource::GuardValidator { name: "docs".into() },
+			"<validation validator=\"docs\">",
+			"</validation>",
+		),
+	] {
+		let mut msg = InboxMessage {
+			source,
+			content: format!("{open}\n{body}"),
+		};
+		assert_eq!(injection_display(&msg).1, msg.content);
+		msg.content.push_str(&format!("\n{close}"));
+		assert_eq!(injection_display(&msg).1, body);
+		msg.source = InboxSource::Inject;
+		assert_eq!(injection_display(&msg).1, msg.content);
+	}
+}
+
 #[tokio::test]
 async fn test_mid_turn_pop_takes_results_and_leaves_user_injections() {
 	// The tool loop delivers results a running turn may be waiting on, but a
@@ -230,4 +290,146 @@ fn test_handed_back_output_loses_invented_reminders() {
 	);
 	assert_eq!(strip_invented_reminders("a\n<system-reminder>cut off"), "a");
 	assert_eq!(strip_invented_reminders("plain reply\n"), "plain reply\n");
+}
+
+// ---- peek_inbox_preview: each source kind renders its own text ----
+
+/// Drops the session's inbox entry even when an assertion panics.
+struct InboxCleanup(String);
+
+impl Drop for InboxCleanup {
+	fn drop(&mut self) {
+		clear_inbox_for_session(&self.0);
+	}
+}
+
+#[tokio::test]
+#[serial_test::serial(session_inbox_preview)]
+async fn every_source_kind_previews_its_own_text() {
+	let cases = [
+		(
+			InboxSource::Monitor {
+				id: "m1".to_string(),
+				description: "build".to_string(),
+			},
+			"monitor m1 (build)",
+		),
+		(InboxSource::BackgroundJob { id: "j1".to_string() }, "background job j1"),
+		(
+			InboxSource::BackgroundJobStatus { id: "j2".to_string() },
+			"background job j2",
+		),
+		(
+			InboxSource::TapRun {
+				id: "t1".to_string(),
+				role: "developer".to_string(),
+			},
+			"tap-run t1 (developer)",
+		),
+		(
+			InboxSource::Skill {
+				name: "deploy".to_string(),
+			},
+			"skill 'deploy'",
+		),
+		(
+			InboxSource::SkillValidator {
+				name: "deploy".to_string(),
+			},
+			"skill validator 'deploy' failed",
+		),
+		(InboxSource::Webhook { hook: "ci".to_string() }, "webhook 'ci'"),
+		(
+			InboxSource::GuardrailHook {
+				script: "check.sh".to_string(),
+			},
+			"guardrail hook 'check.sh'",
+		),
+		(
+			InboxSource::GuardValidator {
+				name: "tests".to_string(),
+			},
+			"validator 'tests' failed",
+		),
+	];
+
+	for (index, (source, expected)) in cases.into_iter().enumerate() {
+		let session_id = format!("inbox-preview-source-{index}");
+		let _cleanup = InboxCleanup(session_id.clone());
+		let id = session_id.clone();
+
+		crate::session::context::with_session_id(session_id, async move {
+			init_inbox_for_session();
+			push_inbox_message(InboxMessage {
+				source,
+				content: "content that must not reach a source preview".to_string(),
+			});
+
+			assert_eq!(peek_inbox_preview(&id).as_deref(), Some(expected), "case {index}");
+			assert!(has_inbox_messages(), "peeking must not consume the message");
+		})
+		.await;
+	}
+}
+
+#[tokio::test]
+#[serial_test::serial(session_inbox_preview)]
+async fn peek_previews_the_front_message_and_nothing_for_an_unknown_session() {
+	let session_id = "inbox-preview-front".to_string();
+	let _cleanup = InboxCleanup(session_id.clone());
+
+	assert_eq!(peek_inbox_preview("inbox-preview-never-created"), None);
+
+	let id = session_id.clone();
+	crate::session::context::with_session_id(session_id, async move {
+		init_inbox_for_session();
+		push_inbox_message(InboxMessage {
+			source: InboxSource::Skill {
+				name: "first".to_string(),
+			},
+			content: "x".to_string(),
+		});
+		push_inbox_message(InboxMessage {
+			source: InboxSource::Skill {
+				name: "second".to_string(),
+			},
+			content: "y".to_string(),
+		});
+
+		assert_eq!(peek_inbox_preview(&id).as_deref(), Some("skill 'first'"));
+		assert_eq!(
+			peek_inbox_preview(&id).as_deref(),
+			Some("skill 'first'"),
+			"a preview must not consume the message it describes"
+		);
+	})
+	.await;
+}
+
+#[tokio::test]
+#[serial_test::serial(session_inbox_preview)]
+async fn schedule_and_inject_previews_show_the_first_line_of_the_content() {
+	let session_id = "inbox-preview-content".to_string();
+	let _cleanup = InboxCleanup(session_id.clone());
+	let id = session_id.clone();
+
+	crate::session::context::with_session_id(session_id, async move {
+		init_inbox_for_session();
+		push_inbox_message(InboxMessage {
+			source: InboxSource::Schedule { id: "s1".to_string() },
+			content: "first line\nsecond line".to_string(),
+		});
+		assert_eq!(
+			peek_inbox_preview(&id).as_deref(),
+			Some("scheduled message: first line…")
+		);
+
+		try_pop_inbox_message().expect("pop the schedule message");
+		push_inbox_message(InboxMessage {
+			source: InboxSource::Inject,
+			content: "short".to_string(),
+		});
+		assert_eq!(peek_inbox_preview(&id).as_deref(), Some("external inject: short"));
+	})
+	.await;
 }

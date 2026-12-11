@@ -32,9 +32,9 @@ use super::schema::{
 };
 use super::validate;
 use crate::config::Config;
-use crate::session::chat::markdown::{is_markdown_content, MarkdownRenderer};
+use crate::protocol::{AssistantPayload, CostPayload, ServerMessage};
+use crate::session::chat::markdown::{is_markdown_content, render_markdown};
 use crate::session::{JsonlSink, OutputSink};
-use crate::websocket::{AssistantPayload, CostPayload, ServerMessage};
 
 /// Final summed totals printed once at the end.
 #[derive(Debug, Default, Clone, Copy)]
@@ -361,6 +361,10 @@ impl Executor {
 				spinner,
 				wf_start: self.started,
 				prior_cost: self.totals.cost,
+				session_base_cost: match s.session {
+					SessionMode::Continue => self.cost_baseline.get(&s.name).map_or(0.0, |b| b.cost),
+					_ => 0.0,
+				},
 				prior_tools: self.totals.tools,
 			};
 			let outcome = run_step(args).await;
@@ -400,7 +404,10 @@ impl Executor {
 						&stderr_tail,
 					));
 				}
-				RunOutcome::Timeout(elapsed) => {
+				RunOutcome::Timeout(stats) => {
+					let elapsed = stats.duration;
+					let stats = self.fold_stats(&s.name, s.session, &stats);
+					self.totals.add(&stats);
 					last_err = Some(format!(
 						"timed out after {}s (attempt {attempt}/{max_attempts})",
 						elapsed.as_secs()
@@ -513,6 +520,9 @@ impl Executor {
 				};
 				let max_attempts = r.seq.retries + 1;
 				let mut last_err: Option<String> = None;
+				// Attempts that ended Empty/NonZero/Timeout were still billed; carry
+				// their stats out so the block's spend reaches totals/max_cost.
+				let mut failed_attempts: Vec<StepStats> = Vec::new();
 				for attempt in 1..=max_attempts {
 					let args = RunStepArgs {
 						role: r.seq.role.clone(),
@@ -528,6 +538,7 @@ impl Executor {
 						spinner: None,
 						wf_start: Instant::now(),
 						prior_cost: 0.0,
+						session_base_cost: 0.0,
 						prior_tools: 0,
 					};
 					match run_step(args).await {
@@ -536,22 +547,28 @@ impl Executor {
 								base: r.base,
 								label: r.label,
 								outcome: Ok(stats),
+								failed_attempts,
 							}
 						}
-						RunOutcome::Empty(_) => {
+						RunOutcome::Empty(stats) => {
+							failed_attempts.push(stats);
 							last_err = Some(format!("empty output (attempt {attempt}/{max_attempts})"));
 						}
-						RunOutcome::NonZero { code, stderr_tail, .. } => {
+						RunOutcome::NonZero {
+							stats,
+							code,
+							stderr_tail,
+						} => {
+							failed_attempts.push(stats);
 							last_err = Some(with_stderr(
 								format!("non-zero exit {code:?} (attempt {attempt}/{max_attempts})"),
 								&stderr_tail,
 							));
 						}
-						RunOutcome::Timeout(e) => {
-							last_err = Some(format!(
-								"timed out after {}s (attempt {attempt}/{max_attempts})",
-								e.as_secs()
-							));
+						RunOutcome::Timeout(stats) => {
+							let secs = stats.duration.as_secs();
+							failed_attempts.push(stats);
+							last_err = Some(format!("timed out after {secs}s (attempt {attempt}/{max_attempts})"));
 						}
 						RunOutcome::SpawnError { source: e, stderr_tail } => {
 							last_err = Some(with_stderr(format!("spawn error: {e}"), &stderr_tail));
@@ -562,6 +579,7 @@ impl Executor {
 					base: r.base,
 					label: r.label,
 					outcome: Err(last_err.unwrap_or_default()),
+					failed_attempts,
 				}
 			}));
 		}
@@ -591,6 +609,9 @@ impl Executor {
 				Ok(r) => r,
 				Err(e) => bail!("parallel step '{}' panicked: {}", p.name, e),
 			};
+			for stats in &res.failed_attempts {
+				self.totals.add(stats);
+			}
 			match res.outcome {
 				Ok(stats) => {
 					box_line(&format!(
@@ -872,6 +893,8 @@ struct ParallelResult {
 	base: String,
 	label: String,
 	outcome: std::result::Result<StepStats, String>,
+	/// Stats of attempts that ended Empty/NonZero before the final outcome.
+	failed_attempts: Vec<StepStats>,
 }
 
 /// Expand a parallel sub-step into its replicas:
@@ -933,7 +956,12 @@ fn continue_delta(base: &mut StepStats, current: &StepStats) -> StepStats {
 		tool_count: current.tool_count,
 		tool_failed: current.tool_failed,
 	};
-	*base = current.clone();
+	// Cumulative figures only grow, so a drop means this run reported nothing
+	// (e.g. it timed out before its first cost frame). Keeping the old baseline
+	// stops the next resume from counting the whole session again.
+	if current.total_tokens() >= base.total_tokens() {
+		*base = current.clone();
+	}
 	folded
 }
 
@@ -1039,9 +1067,9 @@ fn with_stderr(msg: String, stderr_tail: &str) -> String {
 /// Emit a step's assistant response so the user can see what each step
 /// actually produced. Goes to stderr — stdout is reserved for the
 /// workflow's final result. When `markdown_enabled` and the content
-/// looks like markdown, render through the same `MarkdownRenderer` the
-/// interactive chat session uses (with the configured theme); falls
-/// back to plain text on render failure. Trailing blank line provides
+/// looks like markdown, render it the way the interactive chat session
+/// does (with the configured theme); plain text when this build has no
+/// renderer or rendering fails. Trailing blank line provides
 /// visual separation before the next step block.
 fn print_response(output: &str, markdown_enabled: bool, markdown_theme: &str) {
 	let t = output.trim();
@@ -1050,16 +1078,15 @@ fn print_response(output: &str, markdown_enabled: bool, markdown_theme: &str) {
 		return;
 	}
 	eprintln!();
-	if markdown_enabled && is_markdown_content(t) {
-		let theme = markdown_theme.parse().unwrap_or_default();
-		let renderer = MarkdownRenderer::with_theme(theme);
-		// stderr, not stdout: `--format jsonl` reserves stdout for JSON events.
-		match renderer.render_and_eprint(t) {
-			Ok(_) => {}
-			Err(_) => eprintln!("{t}"),
-		}
+	let rendered = if markdown_enabled && is_markdown_content(t) {
+		render_markdown(t, markdown_theme)
 	} else {
-		eprintln!("{t}");
+		None
+	};
+	// stderr, not stdout: `--format jsonl` reserves stdout for JSON events.
+	match rendered {
+		Some(text) => eprint!("{text}"),
+		None => eprintln!("{t}"),
 	}
 	eprintln!();
 }
@@ -1141,34 +1168,50 @@ pub async fn execute(wf: &WorkflowDef, input: &str, config: &Config, format: Opt
 	);
 	eprintln!();
 
-	if wf.is_graph() {
-		let mut current = wf.entry.clone().expect("validated graph workflows set entry");
-		let max = wf.graph_max_transitions();
-		let mut transitions = 0u32;
-		loop {
-			if transitions >= max {
-				bail!("graph exceeded max_transitions ({max}) before reaching {END_NODE}");
-			}
-			let step = wf
-				.steps
-				.iter()
-				.find(|step| step.name() == current)
-				.expect("validator guarantees every graph node exists");
-			ex.exec_node(step, input).await?;
-			transitions += 1;
+	let ran: Result<()> = async {
+		if wf.is_graph() {
+			let mut current = wf.entry.clone().expect("validated graph workflows set entry");
+			let max = wf.graph_max_transitions();
+			let mut transitions = 0u32;
+			loop {
+				if transitions >= max {
+					bail!("graph exceeded max_transitions ({max}) before reaching {END_NODE}");
+				}
+				let step = wf
+					.steps
+					.iter()
+					.find(|step| step.name() == current)
+					.expect("validator guarantees every graph node exists");
+				ex.exec_node(step, input).await?;
+				transitions += 1;
 
-			let next = ex.next_graph_node(wf, &current)?;
-			info_line(&format!("route: {current} -> {next}"));
-			if next == END_NODE {
-				break;
+				let next = ex.next_graph_node(wf, &current)?;
+				info_line(&format!("route: {current} -> {next}"));
+				if next == END_NODE {
+					break;
+				}
+				current = next;
 			}
-			current = next;
+		} else {
+			for step in &wf.steps {
+				ex.exec_node(step, input).await?;
+			}
 		}
-	} else {
-		for step in &wf.steps {
-			ex.exec_node(step, input).await?;
-		}
+		Ok(())
 	}
+	.await;
+	crate::telemetry::record_workflow(crate::telemetry::WorkflowEnd {
+		name: &wf.name,
+		failure: ran.as_ref().err(),
+		steps: wf.steps.len() as u32,
+		duration_ms: ex.totals.duration.as_millis() as u64,
+		cost_usd: ex.totals.cost,
+		tokens_in: ex.totals.input_tokens,
+		tokens_out: ex.totals.output_tokens,
+		tool_calls: ex.totals.tools as u32,
+		graph: wf.is_graph(),
+	});
+	ran?;
 
 	let bullet = "·".bright_black();
 	eprintln!(
@@ -1205,17 +1248,6 @@ pub async fn execute(wf: &WorkflowDef, input: &str, config: &Config, format: Opt
 			request_id: None,
 		}));
 	}
-
-	crate::telemetry::record_workflow(crate::telemetry::WorkflowEnd {
-		name: &wf.name,
-		steps: wf.steps.len() as u32,
-		duration_ms: ex.totals.duration.as_millis() as u64,
-		cost_usd: ex.totals.cost,
-		tokens_in: ex.totals.input_tokens,
-		tokens_out: ex.totals.output_tokens,
-		tool_calls: ex.totals.tools as u32,
-		graph: wf.is_graph(),
-	});
 
 	// Drop any keypresses the user typed during animation so they don't
 	// leak into the shell's input queue when control returns.

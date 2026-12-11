@@ -82,7 +82,7 @@ fn result() -> FoldResult {
 #[tokio::test]
 #[serial_test::serial]
 async fn pending_fold_sidecar_round_trip_preserves_payload_and_governance() {
-	let _data = crate::session::chat::test_support::DataDirGuard::new();
+	let _data = crate::directories::test_support::SharedDataDir::new();
 	let (session, ctx) = parked_briefing_fold("sidecar-round-trip").await;
 	let request = FoldRequest {
 		prepared: prepared_decision(),
@@ -249,7 +249,7 @@ async fn restored_fold_at_exit_leaves_child_files_alone() {
 #[tokio::test]
 #[serial_test::serial]
 async fn detached_spend_is_not_billed_twice() {
-	let _data = crate::session::chat::test_support::DataDirGuard::new();
+	let _data = crate::directories::test_support::SharedDataDir::new();
 	let dir = tempfile::tempdir().unwrap();
 	let journal = dir.path().join("session.jsonl.zst");
 	let sidecar = journal.with_added_extension("fold.json");
@@ -284,4 +284,33 @@ async fn detached_spend_is_not_billed_twice() {
 		.messages
 		.iter()
 		.any(|message| { message.name.as_deref() == Some(super::super::apply::COMPRESSION_MESSAGE_NAME) }));
+}
+
+#[tokio::test]
+async fn a_failed_handoff_removes_the_request_and_starts_the_failure_cooldown() {
+	// If the compact child cannot be started, the request must not be left behind for a
+	// resume that will never find a result, and the fold must back off like a failed one.
+	let dir = tempfile::tempdir().unwrap();
+	let journal = dir.path().join("session.jsonl.zst");
+	let mut session = ChatSession::for_tests(Vec::new());
+	session.session.session_file = Some(journal.clone());
+	session.fold_job = Some(pending_job());
+	let sidecar = journal.with_added_extension("fold.json");
+
+	let applied = detach_fold_before_exit(&mut session, &fold_config(), |_, _| async move {
+		Err(anyhow::anyhow!("compact child exited before ready"))
+	})
+	.await
+	.expect("a failed handoff is reported through the session, not the exit");
+
+	assert!(!applied);
+	assert!(
+		!sidecar.exists(),
+		"an unread request must not survive the failed handoff"
+	);
+	assert!(session.fold_job.is_none());
+	assert!(
+		session.fold_cooldown_until_call > 0,
+		"a failed handoff must hold the next unforced fold"
+	);
 }

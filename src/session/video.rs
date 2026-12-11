@@ -162,6 +162,7 @@ impl VideoProcessor {
 	}
 
 	/// Show video preview in terminal (shows metadata + first frame if possible)
+	#[cfg(feature = "tui")]
 	pub fn show_preview(attachment: &VideoAttachment) -> Result<()> {
 		// Show metadata
 		if let Some((width, height)) = attachment.dimensions {
@@ -199,7 +200,14 @@ impl VideoProcessor {
 		Ok(())
 	}
 
+	/// Builds without the `tui` feature draw no terminal previews.
+	#[cfg(not(feature = "tui"))]
+	pub fn show_preview(_attachment: &VideoAttachment) -> Result<()> {
+		Ok(())
+	}
+
 	/// Try to extract and show a frame preview using ffmpeg
+	#[cfg(feature = "tui")]
 	fn show_frame_preview(video_path: &Path) -> Result<()> {
 		// Try to use ffmpeg to extract first frame
 		let output = std::process::Command::new("ffmpeg")
@@ -222,18 +230,8 @@ impl VideoProcessor {
 			return Err(anyhow::anyhow!("ffmpeg failed to extract frame"));
 		}
 
-		// Load the image from memory
 		let img = image::load_from_memory(&output.stdout)?;
-
-		// Display using viuer
-		let config = viuer::Config {
-			width: Some(40),
-			height: Some(20),
-			absolute_offset: false,
-			..Default::default()
-		};
-
-		viuer::print(&img, &config)?;
+		crate::session::image::ImageProcessor::print_preview(&img)?;
 
 		Ok(())
 	}

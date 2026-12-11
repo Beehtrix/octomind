@@ -16,36 +16,33 @@
 //! freshly named session, and title persistence under a throwaway data dir.
 
 use super::*;
+use crate::directories::test_support::SharedDataDir;
 
-#[test]
-fn new_without_title_switches_to_a_fresh_named_session() {
+#[tokio::test]
+#[serial_test::serial]
+async fn new_without_title_switches_to_a_fresh_named_session() {
+	let _data = crate::directories::test_support::SharedDataDir::new();
 	let mut session = ChatSession::for_tests(Vec::new());
-	let result = handle_new(&mut session, &[]).expect("handled");
+	let result = handle_new(&mut session, &[]).await.expect("handled");
 	let CommandResult::SwitchSession(name) = result else {
 		panic!("expected a session switch");
 	};
 	assert!(!name.is_empty(), "a session name is generated");
 }
 
-#[test]
+#[tokio::test]
 #[serial_test::serial]
-fn new_with_title_persists_the_title_for_the_new_session() {
-	let previous = std::env::var_os("OCTOMIND_DATA_DIR");
-	let dir = tempfile::tempdir().expect("temporary data dir");
-	std::env::set_var("OCTOMIND_DATA_DIR", dir.path());
+async fn new_with_title_persists_the_title_for_the_new_session() {
+	let _data = SharedDataDir::new();
 
 	let mut session = ChatSession::for_tests(Vec::new());
-	let result = handle_new(&mut session, &["My", "Title"]).expect("handled");
+	let result = handle_new(&mut session, &["My", "Title"]).await.expect("handled");
 	let CommandResult::SwitchSession(name) = result else {
 		panic!("expected a session switch");
 	};
 
 	// Read the title store while the throwaway data dir is still active.
 	let meta = crate::session::titles::get_session_meta(&name);
-	match previous {
-		Some(old) => std::env::set_var("OCTOMIND_DATA_DIR", old),
-		None => std::env::remove_var("OCTOMIND_DATA_DIR"),
-	}
 
 	let meta = meta.expect("title metadata written for the new session");
 	assert_eq!(meta.title.as_deref(), Some("My Title"));

@@ -51,7 +51,7 @@ use std::time::Instant;
 // ---------------------------------------------------------------------------
 // Active capabilities registry (process-global; mirrors dynamic.rs pattern)
 //
-// We track per-capability state so we can do LRU eviction when the active
+// In direct mode we use per-capability state for LRU eviction when the active
 // set hits a soft cap. Eviction is the only auto-disable mechanism; we
 // deliberately don't time-decay or domain-shift evict because production
 // agent UX is hurt more by false-disable than by carrying an idle cap.
@@ -64,16 +64,16 @@ use std::time::Instant;
 /// `semantic_search`+`view_signatures` while `codesearch-graph` exposes
 /// `graphrag`, both backed by the same `octocode` server). On eviction
 /// we strip only THIS cap's tools and only kill the server when no other
-/// active cap still references it (refcount → 0). `last_used` updates on
+/// active cap still references it (refcount → 0). In direct mode `last_used` updates on
 /// every successful tool call from any of these servers; LRU eviction
 /// picks the entry with the smallest `last_used`.
 #[derive(Debug, Clone)]
 struct CapState {
 	server_tools: Vec<(String, Vec<String>)>,
-	last_used: Instant,
+	last_used: Option<Instant>,
 }
 
-/// Soft cap on simultaneously-active capabilities. When a new activation
+/// Direct-mode soft cap on simultaneously-active capabilities. When a new activation
 /// would exceed this, the LRU entry is disabled first to make room.
 ///
 /// Sized to balance two pressures:
@@ -125,12 +125,13 @@ fn active_count() -> usize {
 	registry().read().unwrap().len()
 }
 
-fn mark_active(name: &str, server_tools: Vec<(String, Vec<String>)>) {
+fn mark_active(name: &str, server_tools: ServerToolGroups, code_mode: bool) {
+	crate::telemetry::record_count(crate::telemetry::Count::Capability);
 	registry().write().unwrap().insert(
 		name.to_string(),
 		CapState {
 			server_tools,
-			last_used: Instant::now(),
+			last_used: (!code_mode).then(Instant::now),
 		},
 	);
 }
@@ -147,7 +148,7 @@ pub(crate) fn touch_capability_for_server(server_name: &str) {
 	let mut reg = caps.write().unwrap();
 	for state in reg.values_mut() {
 		if state.server_tools.iter().any(|(s, _)| s == server_name) {
-			state.last_used = Instant::now();
+			state.last_used = Some(Instant::now());
 			return;
 		}
 	}
@@ -200,7 +201,8 @@ fn select_lru_in(map: &mut HashMap<String, CapState>) -> Option<(String, ServerT
 /// but don't block: we'd rather have the eviction happen with one stale
 /// server than fail the new activation.
 fn evict_lru_if_full(config: &Config) {
-	if active_count() < MAX_ACTIVE_CAPS {
+	// External tools in code mode grow the script catalog, not the set of direct definitions.
+	if config.mcp.code_mode || active_count() < MAX_ACTIVE_CAPS {
 		return;
 	}
 
@@ -513,7 +515,7 @@ async fn handle_enable(call: &McpToolCall, config: &Config) -> Result<McpToolRes
 				format!("Failed to install deps for capability '{name}': {e:#}"),
 			));
 		}
-		mark_active(&resolved.name, Vec::new());
+		mark_active(&resolved.name, Vec::new(), config.mcp.code_mode);
 		return Ok(McpToolResult::success(
 			call.tool_name.clone(),
 			call.tool_id.clone(),
@@ -639,7 +641,7 @@ async fn handle_enable(call: &McpToolCall, config: &Config) -> Result<McpToolRes
 		crate::mcp::server::clear_function_cache_for_server(server_name);
 	}
 
-	mark_active(&resolved.name, activated_server_tools);
+	mark_active(&resolved.name, activated_server_tools, config.mcp.code_mode);
 
 	// Don't mislead the LLM with "Tools available: none" when no filter
 	// was applied — that path means "expose all server tools", and an
@@ -1157,6 +1159,12 @@ pub async fn auto_activate_capabilities_for_intent(intent: &str, config: &Config
 	let top = evaluate_pick(&intent, top, &scored).await;
 
 	if let Some((score, cap)) = top {
+		// A tool already in the script catalog needs no second, runtime grant.
+		// Check the winner, not the candidates: a redundant match must not
+		// promote the runner-up and activate an unrelated capability.
+		if config.mcp.code_mode && already_scriptable(cap, config).await {
+			return Vec::new();
+		}
 		match activate_capability_inline(&cap.name, config).await {
 			Ok(servers) => {
 				crate::log_info!(
@@ -1174,6 +1182,34 @@ pub async fn auto_activate_capabilities_for_intent(intent: &str, config: &Config
 	}
 
 	Vec::new()
+}
+
+async fn already_scriptable(cap: &crate::agent::registry::ResolvedCapability, config: &Config) -> bool {
+	if cap.mcp_servers.is_empty() || config.mcp.servers.is_empty() {
+		return false;
+	}
+	let listed = crate::mcp::sourced_functions(config).await;
+	for provider in &cap.mcp_servers {
+		let Some(server) = config.mcp.servers.iter().find(|s| s.name() == provider.name()) else {
+			return false;
+		};
+		if server.connection_type() == crate::config::McpConnectionType::Builtin {
+			return false;
+		}
+		let tools = static_server_grant(server, filter_for_server(&cap.allowed_tools, server.name()), config).await;
+		if tools.is_empty() {
+			return false;
+		}
+		if !tools.iter().all(|name| {
+			listed
+				.iter()
+				.any(|(source, f)| source.as_deref() == Some(server.name()) && &f.name == name)
+				&& crate::mcp::tool_map::get_tool_server_name(name).as_deref() == Some(server.name())
+		}) {
+			return false;
+		}
+	}
+	true
 }
 
 /// A plugin's say over the cosine decision: a cosine winner the choice gives
@@ -1347,7 +1383,7 @@ async fn activate_capability_inline(name: &str, config: &Config) -> Result<Vec<S
 		crate::agent::deps::run_dep_entries(&resolved.deps, &resolved.tap_root, None)
 			.await
 			.with_context(|| format!("dep install failed for capability '{name}'"))?;
-		mark_active(&resolved.name, Vec::new());
+		mark_active(&resolved.name, Vec::new(), config.mcp.code_mode);
 		return Ok(Vec::new());
 	}
 	// Make room before activating — drops the LRU active capability if
@@ -1391,7 +1427,7 @@ async fn activate_capability_inline(name: &str, config: &Config) -> Result<Vec<S
 	for server_name in &activated_servers {
 		crate::mcp::server::clear_function_cache_for_server(server_name);
 	}
-	mark_active(&resolved.name, activated_server_tools);
+	mark_active(&resolved.name, activated_server_tools, config.mcp.code_mode);
 	Ok(activated_servers)
 }
 

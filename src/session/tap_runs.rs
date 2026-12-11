@@ -32,6 +32,30 @@ use tokio::sync::{mpsc, watch};
 
 use crate::session::context::{SessionId, SessionMode};
 
+#[cfg(feature = "server")]
+pub(crate) use crate::websocket::run_events::RunEvents;
+
+/// Builds without the WebSocket server have nobody to stream run events to. This type has no
+/// values, so every registry slot stays `None` and the code that would publish an event is
+/// provably unreachable: callers need no build-specific branches.
+#[cfg(not(feature = "server"))]
+pub(crate) enum RunEvents {}
+
+#[cfg(not(feature = "server"))]
+impl RunEvents {
+	pub(crate) fn begin(&mut self, _session_id: &str, _run_id: &str, _role: &str) -> Result<()> {
+		match *self {}
+	}
+
+	pub(crate) fn emit(&mut self, _session_id: &str, _run_id: &str, _event: crate::protocol::RunEvent) -> Result<()> {
+		match *self {}
+	}
+
+	pub(crate) fn is_running(&self, _run_id: &str) -> bool {
+		match *self {}
+	}
+}
+
 const MAX_PENDING_PROMPTS: usize = 32;
 
 /// Why a run saved as running comes back failed when its session is read from
@@ -74,6 +98,8 @@ pub struct TapLiveState {
 	pub last_action: Option<String>,
 	/// Cumulative usage from the child's latest `octomind.usage` notification.
 	pub usage: Option<TapLiveUsage>,
+	/// Model the child runs on, from the same notification.
+	pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -141,6 +167,9 @@ pub(crate) fn merge_history(history: &mut Vec<TapJobInfo>, runs: impl IntoIterat
 			}
 			if run.live.last_action.is_none() {
 				run.live.last_action = previous.live.last_action.clone();
+			}
+			if run.live.model.is_none() {
+				run.live.model = previous.live.model.clone();
 			}
 			*previous = run;
 		} else {
@@ -231,7 +260,7 @@ pub(crate) fn recover_job(message: &crate::session::Message) -> Option<TapJobInf
 struct Registry {
 	jobs: HashMap<SessionId, Vec<TapJob>>,
 	prompts: HashMap<SessionId, HashMap<String, mpsc::Sender<String>>>,
-	websocket: HashMap<SessionId, Option<crate::websocket::run_events::RunEvents>>,
+	websocket: HashMap<SessionId, Option<RunEvents>>,
 	/// Runs found cut off when the session was read from disk, waiting for
 	/// `init_for_session` to queue their handbacks once the inbox exists.
 	interrupted: HashMap<SessionId, Vec<TapJobInfo>>,
@@ -518,9 +547,12 @@ pub fn record_live_action(id: &str, action: String) {
 	with_live(id, |l| l.last_action = Some(action));
 }
 
-/// Record cumulative usage pushed by the run's `octomind.usage` notification.
-pub fn record_live_usage(id: &str, usage: TapLiveUsage) {
-	with_live(id, |l| l.usage = Some(usage));
+/// Record cumulative usage and the model pushed by the run's `octomind.usage` notification.
+pub fn record_live_usage(id: &str, usage: TapLiveUsage, model: Option<String>) {
+	with_live(id, |l| {
+		l.usage = Some(usage);
+		l.model = model;
+	});
 }
 
 fn with_live(id: &str, f: impl FnOnce(&mut TapLiveState)) {
@@ -640,7 +672,7 @@ pub(crate) fn finish_run(
 				events.emit(
 					&parent,
 					id,
-					crate::websocket::protocol::RunEvent::Status { status: *status, error },
+					crate::protocol::RunEvent::Status { status: *status, error },
 				)?;
 			}
 		}
@@ -648,10 +680,9 @@ pub(crate) fn finish_run(
 	Ok(())
 }
 
-pub(crate) fn snapshot_run_log(
-	request: &crate::websocket::protocol::RunLogMessage,
-) -> Result<crate::websocket::protocol::RunLogPayload> {
-	use crate::websocket::protocol::{RunEvent, RunLogPayload};
+#[cfg(feature = "server")]
+pub(crate) fn snapshot_run_log(request: &crate::protocol::RunLogMessage) -> Result<crate::protocol::RunLogPayload> {
+	use crate::protocol::{RunEvent, RunLogPayload};
 	let guard = REGISTRY.read().map_err(|_| anyhow::anyhow!("tap registry poisoned"))?;
 	let reg = guard.as_ref();
 	let job = reg
@@ -695,19 +726,25 @@ pub(crate) fn snapshot_run_log(
 
 /// Generated run IDs are filenames, unlike package tap IDs (`owner/repo`).
 pub fn validate_run_id(id: &str) -> Result<(), String> {
+	let role_valid = |role: &str| {
+		!role.is_empty()
+			&& role
+				.bytes()
+				.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+	};
+	// Runs started before word handles end in `runN` or six hex digits and can still be resumed.
+	let old_suffix_valid = |hash: &str| {
+		hash.strip_prefix("run").is_some_and(|n| {
+			!n.starts_with('0') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok()
+		}) || hash.len() == 6 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+	};
 	let valid = id
 		.strip_prefix("tap-")
-		.and_then(|rest| rest.rsplit_once('-'))
-		.is_some_and(|(role, hash)| {
-			!role.is_empty()
-				&& role
-					.bytes()
-					.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-				&& (hash.strip_prefix("run").is_some_and(|n| {
-					!n.starts_with('0')
-						&& !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-						&& n.parse::<u64>().is_ok()
-				}) || hash.len() == 6 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+		.is_some_and(|rest| match octolib::utils::scoped_id::strip_name(rest) {
+			Some(role) => role_valid(role),
+			None => rest
+				.rsplit_once('-')
+				.is_some_and(|(role, hash)| role_valid(role) && old_suffix_valid(hash)),
 		});
 	if valid {
 		Ok(())
@@ -716,6 +753,7 @@ pub fn validate_run_id(id: &str) -> Result<(), String> {
 	}
 }
 
+#[cfg(feature = "server")]
 pub(crate) fn enable_run_events(sender: Option<crate::websocket::server::WsSender>) -> Result<()> {
 	let session_id = crate::session::context::current_session_id().context("bound session context missing")?;
 	let mut guard = REGISTRY.write().map_err(|_| anyhow::anyhow!("tap registry poisoned"))?;
@@ -732,6 +770,7 @@ pub(crate) fn enable_run_events(sender: Option<crate::websocket::server::WsSende
 	Ok(())
 }
 
+#[cfg(feature = "server")]
 pub(crate) fn unbind_run_events(sender: &crate::websocket::server::WsSender) -> Result<()> {
 	let mut guard = REGISTRY.write().map_err(|_| anyhow::anyhow!("tap registry poisoned"))?;
 	if let Some(reg) = guard.as_mut() {
@@ -743,9 +782,7 @@ pub(crate) fn unbind_run_events(sender: &crate::websocket::server::WsSender) -> 
 }
 
 /// Returns None on other transports, including ACP's channel-based output.
-pub(crate) fn with_run_events<R>(
-	f: impl FnOnce(&mut crate::websocket::run_events::RunEvents, &str) -> Result<R>,
-) -> Result<Option<R>> {
+pub(crate) fn with_run_events<R>(f: impl FnOnce(&mut RunEvents, &str) -> Result<R>) -> Result<Option<R>> {
 	let Some(session_id) = crate::session::context::current_session_id() else {
 		return Ok(None);
 	};
