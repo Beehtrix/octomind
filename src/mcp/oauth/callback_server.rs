@@ -92,11 +92,22 @@ pub async fn start_callback_server(
 		})
 		.ok_or_else(|| anyhow!("callback_url must have a valid port"))?;
 
-	// Bind to the configured host:port
+	// Bind to the configured host:port. A port of 0 asks the OS for a free one
+	// (RFC 8252 §7.3 lets a native client use any port on a loopback redirect),
+	// and the authorization server must be told the port actually bound.
 	let listener = TcpListener::bind((host, port)).await?;
+	let bound_port = listener.local_addr()?.port();
 
-	// Use the exact callback_url as configured by user
-	let redirect_uri = callback_url.clone();
+	let redirect_uri = if bound_port == port {
+		// A configured port behaves exactly as before: the exact callback_url.
+		callback_url.clone()
+	} else {
+		let mut bound = parsed_url.clone();
+		bound
+			.set_port(Some(bound_port))
+			.map_err(|_| anyhow!("callback_url cannot carry a port"))?;
+		bound.to_string()
+	};
 
 	// Build authorization URL with the configured redirect_uri
 	// Use the code_verifier passed to this function to generate the challenge
@@ -346,13 +357,14 @@ async fn process_callback(query: &str, state: &CallbackServerState) -> OAuthCall
 				scopes: scopes.clone(),
 			};
 			// Save under the server name — the key get_valid_token looks up.
-			// A failed save means re-auth next time; say so instead of hiding it.
 			if let Err(e) = save_token(&state.server_name, &metadata).await {
-				crate::log_error!(
-					"Failed to persist OAuth token for '{}' (re-auth will be required): {}",
-					state.server_name,
-					e
-				);
+				crate::log_error!("Failed to persist OAuth token for '{}': {}", state.server_name, e);
+				return OAuthCallbackResult::Error {
+					error: "token_storage_failed".into(),
+					description: Some(
+						"Octomind could not save the sign-in. Check the data directory is writable.".into(),
+					),
+				};
 			}
 
 			OAuthCallbackResult::Success {

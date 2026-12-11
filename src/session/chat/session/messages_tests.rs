@@ -14,6 +14,52 @@
 
 use super::*;
 
+fn typed_message(
+	text: &str,
+	images: Vec<crate::session::image::ImageAttachment>,
+	videos: Vec<crate::session::video::VideoAttachment>,
+) -> crate::utils::terminal_output::TypedMessage {
+	crate::utils::terminal_output::TypedMessage {
+		text: text.to_string(),
+		images,
+		videos,
+	}
+}
+
+fn image_attachment() -> crate::session::image::ImageAttachment {
+	crate::session::image::ImageAttachment {
+		data: crate::session::image::ImageData::Base64("aGVsbG8=".to_string()),
+		media_type: "image/png".to_string(),
+		source_type: crate::session::image::SourceType::Clipboard,
+		dimensions: None,
+		size_bytes: None,
+	}
+}
+
+fn video_attachment() -> crate::session::video::VideoAttachment {
+	crate::session::video::VideoAttachment {
+		data: crate::session::video::VideoData::Base64("aGVsbG8=".to_string()),
+		media_type: "video/mp4".to_string(),
+		source_type: crate::session::video::SourceType::Clipboard,
+		dimensions: None,
+		size_bytes: None,
+		duration_secs: None,
+	}
+}
+
+fn usage(cost: Option<f64>, input_tokens: u64) -> crate::session::TokenUsage {
+	crate::session::TokenUsage {
+		input_tokens,
+		cache_read_tokens: 0,
+		cache_write_tokens: 0,
+		output_tokens: 10,
+		reasoning_tokens: 0,
+		total_tokens: input_tokens + 10,
+		cost,
+		request_time_ms: Some(25),
+	}
+}
+
 #[test]
 fn message_lifecycle_persists_each_role_and_runtime_summary() {
 	let dir = tempfile::tempdir().unwrap();
@@ -29,7 +75,7 @@ fn message_lifecycle_persists_each_role_and_runtime_summary() {
 		.add_system_managed_turn_message("<system-note>event</system-note>")
 		.unwrap();
 	session
-		.add_tool_message("tool result", "call-1", "view", &config, Vec::new(), Vec::new())
+		.add_tool_message("tool result", "call-1", "view", &config, Vec::new(), Vec::new(), None)
 		.unwrap();
 	session
 		.add_assistant_message("assistant answer", None, &config, "assistant")
@@ -60,7 +106,13 @@ fn disabled_spending_limits_continue_and_request_checkpoint_tracks_cost() {
 }
 
 #[test]
+#[serial_test::serial]
 fn spending_thresholds_stop_execution_only_when_exceeded() {
+	// Over a threshold the session asks the user: stdin at /dev/null so the
+	// answer is the non-interactive decline whatever stdin the harness inherited.
+	#[cfg(unix)]
+	let _stdin = crate::session::chat::test_support::StdinNullGuard::new();
+
 	let mut session = ChatSession::for_tests(Vec::new());
 	let mut config = crate::session::chat::test_support::fake_provider_config();
 
@@ -88,6 +140,207 @@ fn spending_thresholds_stop_execution_only_when_exceeded() {
 	assert_eq!(session.spending_stop, Some(SpendingStop::Request));
 	session.start_request_spending_tracking();
 	assert_eq!(session.spending_stop, None);
+}
+
+#[test]
+#[serial_test::serial]
+fn session_spending_threshold_trips_at_the_limit_and_not_just_below() {
+	// At the limit the session asks the user: stdin at /dev/null so the answer
+	// is the non-interactive decline whatever stdin the harness inherited.
+	#[cfg(unix)]
+	let _stdin = crate::session::chat::test_support::StdinNullGuard::new();
+
+	let mut session = ChatSession::for_tests(Vec::new());
+	let mut config = crate::session::chat::test_support::fake_provider_config();
+	config.max_session_spending_threshold = 1.0;
+	session.spending_threshold_checkpoint = 0.5;
+
+	// Just below the limit: nothing is asked, the checkpoint stays where it was
+	session.session.info.total_cost = 1.49;
+	assert!(session.check_spending_threshold(&config).unwrap());
+	assert_eq!(session.spending_stop, None);
+	assert_eq!(session.spending_threshold_checkpoint, 0.5);
+
+	// Exactly at the limit: `>=` trips and the session stops
+	session.session.info.total_cost = 1.5;
+	assert!(!session.check_spending_threshold(&config).unwrap());
+	assert_eq!(session.spending_stop, Some(SpendingStop::Session));
+}
+
+#[test]
+fn request_spending_threshold_continues_while_under_its_limit() {
+	let mut session = ChatSession::for_tests(Vec::new());
+	let mut config = crate::session::chat::test_support::fake_provider_config();
+	config.max_request_spending_threshold = 1.0;
+
+	session.session.info.total_cost = 0.4;
+	session.start_request_spending_tracking();
+	// $0.90 spent since the request started: under the $1.00 turn limit
+	session.session.info.total_cost = 1.3;
+
+	assert!(session.check_request_spending_threshold(&config).unwrap());
+	assert_eq!(session.spending_stop, None);
+}
+
+#[test]
+fn mid_turn_user_message_attaches_media_a_permissive_model_accepts() {
+	let mut session = ChatSession::for_tests(Vec::new());
+	// Depends on octolib's reference table: `provider_supports_vision`
+	// (model_utils.rs) treats a model the table does not list as permissive. If
+	// this fails, octolib started listing this name — the permissive rule is
+	// what is under test, so pick another name it does not know.
+	session.model = "openrouter:vendor/totally-unknown-model-xyz".to_string();
+
+	session
+		.add_mid_turn_user_message(typed_message(
+			"look at this",
+			vec![image_attachment()],
+			vec![video_attachment()],
+		))
+		.unwrap();
+
+	let message = session.session.messages.last().expect("message added");
+	assert_eq!(message.role, "user");
+	assert_eq!(message.content, "look at this");
+	assert_eq!(message.images.as_ref().map(Vec::len), Some(1));
+	assert_eq!(message.videos.as_ref().map(Vec::len), Some(1));
+	// It joins the running turn instead of starting one
+	assert!(session.completion_gate_eligible);
+}
+
+#[test]
+fn mid_turn_user_message_drops_media_a_text_only_model_refuses() {
+	let mut session = ChatSession::for_tests(Vec::new());
+	// Depends on octolib's reference table: it lists deepseek-v4-pro as
+	// text-only. If this fails the table changed — the drop path needs a model
+	// the table still refuses, not a change here.
+	session.model = "deepseek:deepseek-v4-pro".to_string();
+
+	session
+		.add_mid_turn_user_message(typed_message(
+			"look at this",
+			vec![image_attachment()],
+			vec![video_attachment()],
+		))
+		.unwrap();
+
+	let message = session.session.messages.last().expect("message added");
+	assert_eq!(message.role, "user");
+	assert_eq!(message.content, "look at this");
+	assert!(message.images.is_none(), "refused image must not be attached");
+	assert!(message.videos.is_none(), "refused video must not be attached");
+}
+
+#[test]
+fn assistant_message_without_usage_clears_the_recorded_main_cost() {
+	let mut session = ChatSession::for_tests(Vec::new());
+	let config = crate::session::chat::test_support::fake_provider_config();
+	session.session.info.record_main_cost(Some(1.0));
+	let exchange = ProviderExchange::new(serde_json::json!({}), serde_json::json!({}), None, "test");
+
+	session
+		.add_assistant_message("answer", Some(exchange), &config, "assistant")
+		.unwrap();
+
+	assert!(session.session.info.main_cost.is_none());
+	assert_eq!(session.session.info.total_api_calls, 0);
+	// The reply itself is still recorded
+	assert_eq!(session.last_response, "answer");
+}
+
+#[test]
+fn assistant_message_calibrates_the_prompt_estimate_against_reported_tokens() {
+	let mut session = ChatSession::for_tests(Vec::new());
+	let config = crate::session::chat::test_support::fake_provider_config();
+	// A prompt estimate needs the tool definitions the request would carry
+	session.cached_tools = Some(Vec::new());
+	session.add_user_message(&"word ".repeat(4000)).unwrap();
+
+	// The estimate the reply is calibrated against is taken over the transcript
+	// as it stands before the reply is appended, and the provider reports the
+	// prompt it billed: input plus cache read plus cache write.
+	let estimate = session.raw_context_estimate().expect("tool definitions cached");
+	let reported = usage(Some(0.1), 4000);
+	let actual = reported.input_tokens + reported.cache_read_tokens + reported.cache_write_tokens;
+
+	let exchange = ProviderExchange::new(serde_json::json!({}), serde_json::json!({}), Some(reported), "test");
+	session
+		.add_assistant_message("answer", Some(exchange), &config, "assistant")
+		.unwrap();
+
+	// First sample: the factor is the clamped ratio itself, not a smoothed one.
+	let factor = session.prompt_calibration.expect("prompt calibration recorded");
+	assert_eq!(factor, (actual as f64 / estimate as f64).clamp(0.5, 2.0));
+}
+
+#[test]
+fn assistant_message_moves_the_cache_marker_to_the_latest_user_message() {
+	let mut session = ChatSession::for_tests(Vec::new());
+	let config = crate::session::chat::test_support::fake_provider_config();
+	// Depends on octolib's reference table: the Anthropic provider reports
+	// claude-sonnet-4-6 as cacheable, which is what moves the marker. If this
+	// fails the table changed — pick a model it still marks cacheable.
+	session.session.info.model = "anthropic:claude-sonnet-4-6".to_string();
+	session.add_user_message("first").unwrap();
+
+	let exchange = ProviderExchange::new(
+		serde_json::json!({}),
+		serde_json::json!({}),
+		Some(usage(Some(0.2), 100)),
+		"test",
+	);
+	session
+		.add_assistant_message("answer", Some(exchange), &config, "assistant")
+		.unwrap();
+
+	let user = session
+		.session
+		.messages
+		.iter()
+		.find(|message| message.role == "user")
+		.expect("user message");
+	assert!(user.cached, "auto cache must mark the latest user message");
+	// A fresh checkpoint starts counting from zero again
+	assert_eq!(session.session.info.current_total_tokens, 0);
+	assert_eq!(session.session.info.current_non_cached_tokens, 0);
+}
+
+#[test]
+fn assistant_message_falls_back_to_the_raw_response_cost() {
+	let mut session = ChatSession::for_tests(Vec::new());
+	let config = crate::session::chat::test_support::fake_provider_config();
+	let exchange = ProviderExchange::new(
+		serde_json::json!({}),
+		serde_json::json!({"usage": {"cost": 0.25}}),
+		Some(usage(None, 100)),
+		"test",
+	);
+
+	session
+		.add_assistant_message("answer", Some(exchange), &config, "assistant")
+		.unwrap();
+
+	assert!((session.session.info.total_cost - 0.25).abs() < 1e-9);
+}
+
+#[test]
+fn assistant_message_without_any_cost_records_none() {
+	let mut session = ChatSession::for_tests(Vec::new());
+	let config = crate::session::chat::test_support::fake_provider_config();
+	session.session.info.record_main_cost(Some(1.0));
+	let exchange = ProviderExchange::new(
+		serde_json::json!({}),
+		serde_json::json!({}),
+		Some(usage(None, 100)),
+		"test",
+	);
+
+	session
+		.add_assistant_message("answer", Some(exchange), &config, "assistant")
+		.unwrap();
+
+	assert!(session.session.info.main_cost.is_none());
+	assert_eq!(session.session.info.total_cost, 1.0);
 }
 
 #[test]
@@ -150,6 +403,52 @@ fn stale_time_note_is_renewed_before_a_system_managed_turn() {
 	assert_eq!(messages.len(), 2, "a fresh time note, then the turn's message");
 	assert!(messages[0].content.contains("Current time: "));
 	assert!(messages[1].content.contains("schedule fired"));
+}
+
+#[test]
+fn meter_line_comes_once_per_tenth_of_the_tightest_limit() {
+	let mut session = ChatSession::for_tests(Vec::new());
+	let mut config = crate::session::chat::test_support::fake_provider_config();
+	config.max_session_spending_threshold = 5.0;
+	config.max_request_spending_threshold = 1.0;
+
+	session.session.info.total_cost = 0.09;
+	session.note_session_meter(&config).unwrap();
+	assert!(
+		session.session.messages.is_empty(),
+		"under a tenth of the $1.00 turn limit"
+	);
+
+	session.session.info.total_cost = 0.3;
+	session.session.info.total_api_time_ms = 75_000;
+	session.note_session_meter(&config).unwrap();
+	session.note_session_meter(&config).unwrap();
+	let messages = &session.session.messages;
+	assert_eq!(messages.len(), 1, "one line for the step, none for the repeat");
+	assert!(crate::session::is_system_managed_user_content(&messages[0].content));
+	assert!(messages[0].content.contains(
+		"[meter] cost $0.30 : $4.70 left of the $5.00 session limit : $0.70 left of the $1.00 turn limit : working time 1m15s"
+	));
+}
+
+#[test]
+fn without_a_limit_the_meter_line_comes_when_the_cost_doubles() {
+	assert_eq!(meter_step(0.0, None, None), METER_FIRST_LINE_USD);
+	assert_eq!(meter_step(2.0, None, None), 2.0);
+	assert_eq!(meter_step(2.0, Some(5.0), Some(1.0)), 0.1);
+	assert_eq!(meter_step(2.0, Some(5.0), None), 0.5);
+
+	let mut session = ChatSession::for_tests(Vec::new());
+	let mut config = crate::session::chat::test_support::fake_provider_config();
+	config.max_session_spending_threshold = 0.0;
+	config.max_request_spending_threshold = 0.0;
+	for cost in [0.1, 0.3, 0.5, 0.7] {
+		session.session.info.total_cost = cost;
+		session.note_session_meter(&config).unwrap();
+	}
+	let messages = &session.session.messages;
+	assert_eq!(messages.len(), 2, "at $0.30, then at $0.70 once the cost has doubled");
+	assert!(messages[0].content.contains("[meter] cost $0.30 : working time 0m00s"));
 }
 
 #[test]
@@ -280,7 +579,7 @@ async fn inbox_sinks_shape_background_job_results() {
 		source: InboxSource::BackgroundJob {
 			id: "octofs://jobs/1".to_string(),
 		},
-		content: crate::session::shell_jobs::delivery_message(
+		content: crate::session::background_jobs::delivery_message(
 			"<background_job resource=\"octofs://jobs/1\">",
 			&"line of output\n".repeat(500),
 		),
@@ -413,7 +712,7 @@ fn tool_image_messages_roundtrip_through_session_persistence() {
 			Vec::new()
 		};
 		session
-			.add_tool_message(text, id, "screenshot", &config, images, Vec::new())
+			.add_tool_message(text, id, "screenshot", &config, images, Vec::new(), None)
 			.unwrap();
 	}
 	session
@@ -547,6 +846,52 @@ async fn inbox_head_that_becomes_a_user_turn_is_submitted_to_plugins() {
 	assert_eq!(stub.sent(event::PROMPT_SUBMIT)[0]["prompt"], "a new request");
 
 	crate::plugins::end_session("o5-prompt-inbox");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn inbox_head_that_becomes_a_user_turn_activates_a_matching_skill() {
+	use crate::session::inbox::{InboxMessage, InboxSource};
+
+	let _data = crate::directories::test_support::SharedDataDir::new();
+	let workdir = tempfile::tempdir().unwrap();
+	let skill_dir = workdir.path().join(".agents").join("skills").join("inbox-turn-skill");
+	std::fs::create_dir_all(&skill_dir).unwrap();
+	std::fs::write(
+		skill_dir.join("SKILL.md"),
+		"---\nname: inbox-turn-skill\ndescription: Inbox turn rule fixture\ndomains: *\nrules:\n  - content(frobnicate)\n---\n\nINBOX-TURN-SKILL-BODY\n",
+	)
+	.unwrap();
+
+	let sid = "inbox-turn-skill-activation".to_string();
+	let mut session = ChatSession::for_tests(Vec::new());
+	let config = crate::session::chat::test_support::fake_provider_config();
+	let (_tx, rx) = tokio::sync::watch::channel(false);
+	let batch = vec![InboxMessage {
+		source: InboxSource::Inject,
+		content: "please frobnicate the widget".to_string(),
+	}];
+
+	crate::session::context::with_session_id(sid.clone(), async {
+		crate::session::context::set_session_workdir(&sid, workdir.path().to_path_buf());
+		crate::mcp::runtime::skill_auto::init_pool("assistant");
+		session.add_inbox_batch(batch, &config, rx).await.unwrap();
+	})
+	.await;
+
+	assert!(
+		session
+			.session
+			.messages
+			.iter()
+			.any(|m| m.content.contains("INBOX-TURN-SKILL-BODY")),
+		"the matching skill is injected: {:?}",
+		session.session.messages
+	);
+	let last = session.session.messages.last().unwrap();
+	assert_eq!(last.content, "please frobnicate the widget");
+
+	crate::session::context::cleanup_session(&sid);
 }
 
 #[tokio::test]

@@ -557,7 +557,7 @@ servers = [{name="agent", type="builtin"}]
 	let main_after = fs::read_to_string(&main).unwrap();
 	assert!(main_after.contains("# retained"));
 	let value = parse(&main_after);
-	assert_eq!(value["version"].as_integer(), Some(36));
+	assert_eq!(value["version"].as_integer(), Some(i64::from(CURRENT_CONFIG_VERSION)));
 	assert!(value.get("agents").is_none());
 	let value = parse(&fs::read_to_string(&sibling).unwrap());
 	assert!(value.get("agents").is_none());
@@ -636,5 +636,33 @@ fn v36_external_agent_server_in_any_file_keeps_refs_and_the_entry() {
 			.collect();
 		assert_eq!(remaining.len(), 1);
 		assert_eq!(remaining[0]["type"].as_str(), Some("stdio"));
+	}
+}
+
+#[test]
+fn v37_adds_plan_advance_from_the_template_and_keeps_an_explicit_opt_out() {
+	for (compression, expected) in [
+		("[compression]\nthreshold = 0", true),
+		("[compression]\nthreshold = 0\nplan = false", false),
+		("compression = { threshold = 0 }", true),
+		("compression = { threshold = 0, plan = false }", false),
+	] {
+		let migrated = parse(&migrate_once(&format!("version = 36\n{compression}\n")));
+		assert_eq!(migrated["compression"]["plan"].as_bool(), Some(expected));
+		assert_eq!(migrated["compression"]["threshold"].as_integer(), Some(0));
+	}
+}
+
+#[test]
+fn v38_adds_the_async_tool_keys_from_the_template_and_keeps_an_explicit_value() {
+	for (mcp, yield_seconds) in [
+		("[mcp]\ncode_mode = true", Some(0)),
+		("[mcp]\ncode_mode = true\nasync_yield_seconds = 45", Some(45)),
+		("mcp = { code_mode = false }", Some(0)),
+	] {
+		let migrated = parse(&migrate_once(&format!("version = 37\n{mcp}\n")));
+		assert_eq!(migrated["mcp"]["async_yield_seconds"].as_integer(), yield_seconds);
+		assert_eq!(migrated["mcp"]["async_max_wait_seconds"].as_integer(), Some(600));
+		assert_eq!(migrated["version"].as_integer(), Some(38));
 	}
 }

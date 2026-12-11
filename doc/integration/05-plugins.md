@@ -465,6 +465,53 @@ The user ran a slash command the plugin declared in `commands`. Only the plugin 
 
 Extra effects: `output`.
 
+#### The view of a command's answer
+
+`output` may carry a `view`: the answer described by meaning, so that Octomind draws it in its own style, as a titled block of rows with a closing line. The plugin states what each piece of text is, and the host picks layout and colours. `text` stays the same answer in plain words, for a host or client that does not draw a view. A view from any plugin is drawn; without one, the terminal shows `text` in a frame named after the plugin.
+
+| Field of `view` | Type | Meaning |
+|-------|------|---------|
+| `title` | string | Shown in the opening and the closing line. The command as typed when absent. |
+| `subtitle` | string | Shown after the title in the opening line. |
+| `rows` | list of rows | The body of the block, in order. |
+| `status` | `ok` or `error` | How the closing line is drawn. `ok` when absent. |
+| `summary` | string | Shown after the title in the closing line. With `error` it says what failed. |
+
+| Field of a row | Type | Meaning |
+|-------|------|---------|
+| `kind` | string | Where the row sits in the block. See below. |
+| `key` | string | `pair` only: the label the value is aligned after. |
+| `spans` | list of spans | The text of the row, in pieces that each carry their own tone. |
+
+| Field of a span | Type | Meaning |
+|-------|------|---------|
+| `text` | string | The piece of text. |
+| `tone` | string | What the text means. `plain` when absent. |
+
+Row kinds:
+
+| `kind` | Meaning |
+|------|---------|
+| `section` | A heading at the block's edge that the rows below belong to. |
+| `pair` | A label and its value, indented under a section. The labels of one view share a column. |
+| `line` | A line at the block's edge: a note, a hint, an empty-state message. |
+| `blank` | An empty line. |
+| `text` | A line indented under a section. |
+
+Tones:
+
+| `tone` | Meaning |
+|------|---------|
+| `plain` | No special meaning. |
+| `muted` | Secondary detail: metadata, hints. |
+| `strong` | The main content of a row. |
+| `accent` | A name or state to tell apart from its neighbours. |
+| `good` | Success, or a finished state. |
+| `warn` | Needs a look: an empty result, a warning, an open state. |
+| `highlight` | The most important item of its kind. |
+
+A `kind` that the host does not know is drawn as `text`, and a `tone` that it does not know is drawn as `plain`. This lets a newer plugin send kinds and tones that an older Octomind does not draw.
+
 ### status
 
 `/info` or a connected client asks for the plugin's state. The payload is empty.
@@ -488,8 +535,9 @@ wins, and later plugins are not asked.
 |-----------|-----------|-------------------------|
 | `skills` | A user message matched no skill by rule. One choice among the skills that are not active and `none`. | The chosen skill is activated when its probability is at least 0.6. |
 | `capabilities` | A user message, after the capabilities were ranked by text similarity. One choice among the 5 best and `none`. | A capability picked by similarity is dropped when the choice gives it less than 0.05. With none picked, the chosen one is activated at 0.6 or more. |
-| `taps` | A task is delegated without naming an agent. One choice among the 16 best matches and `none`. | The chosen agent gets the task; `none` starts nothing. |
 | `compression` | A fold of the history, once per fold. `items` holds the tool results the fold would summarize. | A result whose probability of still being needed is below 0.5 is dropped from the fold's input and stays readable in the archive. |
+
+Automatic tap routing uses its own scorer and does not emit a `judge` event.
 
 Extra effects: `judgements`, a table from question id, and from item id for `items`, to the answer:
 `{type: "yes_no", yes}` with the probability of yes, or `{type: "choice", choice, probabilities}` with the most
@@ -530,7 +578,7 @@ then extends the one before it, so providers that cache by prompt prefix reuse t
 | Effect | Value | What Octomind does |
 |--------|-------|--------------------|
 | `context` | list of `{name, text}` | Keeps the block by `name` and writes its text into the history, just before the next model request, as a message managed by the system and named `plugin_context:<plugin>:<name>`. The text is written again only when it changes, or when a compaction folded the earlier copy away. A block with the same `name` is replaced. No `text` removes the block and adds nothing to the history; copies already written stay there. |
-| `pin` | list of `{name, text, items}` | Keeps text through every compaction and recites it near the end of the context. `items` are lines the host keeps as separate items when it folds history. An item is a string, or `{text, label, from_request}`: the fold lists it as `label: text` (`constraint: text` without a label), and with `from_request` it names the user's message as the source when that message contains the text. No `text` removes the block. A plugin's pinned blocks are joined in the order they were first set. Pins are stored with the session. |
+| `pin` | list of `{name, text, items, standing}` | Keeps text through every compaction and recites it near the end of the context. A block with `standing: true` is not recited: octomind sends it as its own message when it changes and after a compaction removed it, and never repeats it by volume. `items` are lines the host keeps as separate items when it folds history. An item is a string, or `{text, label, from_request}`: the fold lists it as `label: text` (`constraint: text` without a label), and with `from_request` it names the user's message as the source when that message contains the text. No `text` removes the block. A plugin's pinned blocks are joined in the order they were first set. Pins are stored with the session. |
 | `usage` | list of `{label, calls, input_tokens, output_tokens, reasoning_tokens, cost, wall_ms, blocking}` | Books the spend into the session's cost under the plugin. `label` is shown in `/info`, `cost` is in US dollars, `wall_ms` is milliseconds, `blocking` says the agent waited for the calls. |
 | `report` | `{mechanics, totals}` | Stores the plugin's accounting for the session as data, for the machine-readable cost output. A new report replaces the previous one. `mechanics` maps a name to any JSON; `totals` holds `chat_calls`, `decision_calls`, `wall_blocking_ms`, `wall_background_ms` (leave it out when the plugin cannot tell), `api_ms`, `input_tokens`, `output_tokens`, `reasoning_tokens` and `cost`. |
 | `notice` | list of strings | Shows each entry to the user as a dim notice. An entry may hold several lines. |
@@ -549,7 +597,7 @@ then extends the one before it, so providers that cache by prompt prefix reuse t
 | `continue` | string | Keeps the turn going with this text as the next input. |
 | `verified` | bool | The plugin checked the turn's work and found it complete. The host passes it to a parent session as the subagent's verdict. |
 | `inherit` | any JSON | A value handed to the subagent's `session.start`. |
-| `output` | `{text, data}` | The result of a command. `text` is shown to the user; `data` is a structured result for clients that render it themselves. |
+| `output` | `{text, data, view}` | The result of a command. `text` is shown to the user; `data` is a structured result for clients that render it themselves; `view` describes the answer so that Octomind draws it in its own style. See [The view of a command's answer](#the-view-of-a-commands-answer). |
 | `rows` | list of `{label, value}` | Label and value pairs for `/info`. |
 | `judgements` | table of id to `{type, ...}` | The answers to a `judge` event. See [judge](#judge). |
 

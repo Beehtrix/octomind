@@ -19,6 +19,13 @@ arguments. Do not paste shell comments after slash commands: they become argumen
 /info
 ```
 
+In the interactive CLI, type `!` to see the **Shell** label and suggestions. Keep typing and press Enter to run exactly your command, e.g. `!git status`.
+Tab opens the completion picker (Enter selects, Esc closes). Paths complete locally; command names come from local zsh when installed, without user plugins.
+Execution uses the role’s enabled MCP `shell` tool, including one granted by a capability. No server is hardcoded and no shell permission is granted by typing `!`.
+The command and tool result stay in session context for the next model request; Enter does not ask the model to reply.
+Like other non-indented input, the command is saved in CLI history. Use non-interactive commands, not terminal editors.
+Use a leading space to send a literal `!` as chat. Multiline text, Markdown images, and Ctrl+G never execute a command.
+
 ## Command Summary
 
 | Command | Purpose |
@@ -534,12 +541,15 @@ revises, or finishes it; without a plugin, `/plan` reports that there is no plan
 
 ### `/skill [NAME|PAGE|PATTERN [PAGE]]`
 
-Manage skills from taps. Skills are reusable instruction packs that inject domain knowledge into context.
+Manually browse skills across all installed tap agents. Toggle a tap skill from another namespace with its
+listed `namespace/name`; this loads instructions only. Automatic activation and startup preloads stay
+owner-scoped. See [Skills](../usage/15-skills.md).
 
 | Usage | Description |
 |-------|-------------|
 | `/skill` | List all skills (active first, then alphabetical), 15 per page |
-| `/skill <name>` | Toggle the skill: enable it if inactive (`use`), disable it if active (`forget`). Unknown names return `Skill not found`. |
+| `/skill <name>` | Toggle a skill by its listed name. Unknown names return `Skill not found`. |
+| `/skill <namespace>/<name>` | Toggle a tap skill from another namespace in instructions-only mode. |
 | `/skill <page>` | Show page N of the skill list |
 | `/skill *pattern*` | Filter skills by glob pattern |
 | `/skill *pattern* <page>` | Show page N of the filtered list |
@@ -607,6 +617,9 @@ With the default Besydr plugin, `/learning` lists, shows and deletes the lessons
 rules and skills it generated (`/learning evolution`). Octomind no longer has a built-in `/learning`. The
 subcommands and their effects are documented by Besydr: [Learning](https://besydr.com/docs/learning). Without a
 connected plugin, the command does not exist.
+
+Besydr also registers `/board`, which shows the shared boards of the project: `/board` lists the boards,
+`/board <board>` lists its entries (`page <n>` for later pages) and `/board <board> <id>` prints entries in full.
 
 ## Common questions
 

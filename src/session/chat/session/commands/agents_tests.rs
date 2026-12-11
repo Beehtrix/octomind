@@ -17,8 +17,8 @@
 //! used by `/info`.
 
 use super::*;
+use crate::directories::test_support::SharedDataDir;
 
-use crate::session::chat::test_support::EnvGuard;
 use crate::session::tap_runs::{TapJob, TapJobStatus, TapLiveState, TapLiveUsage};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
@@ -101,6 +101,7 @@ async fn list_detail_and_stats_cover_every_job_status() {
 					cache_read_tokens: 50,
 					cost: 0.25,
 				}),
+				model: None,
 			},
 		));
 		crate::session::tap_runs::register_job(job("done-agent", TapJobStatus::Done, TapLiveState::default()));
@@ -220,8 +221,6 @@ fn elapsed_secs_saturates_on_future_clock() {
 // Snapshot reading (sandboxed data dir)
 // ---------------------------------------------------------------------------
 
-const DATA_DIR_KEY: &str = "OCTOMIND_DATA_DIR";
-
 fn sandbox(tag: &str) -> std::path::PathBuf {
 	let dir = std::env::temp_dir().join(format!("octomind-agents-{tag}-{}", std::process::id()));
 	if dir.exists() {
@@ -266,9 +265,8 @@ fn summary_line() -> String {
 #[test]
 #[serial_test::serial]
 fn read_agent_snapshot_parses_summary_and_last_action() {
-	let _env = EnvGuard::new(&[DATA_DIR_KEY]);
 	let data_dir = sandbox("snapshot");
-	std::env::set_var(DATA_DIR_KEY, &data_dir);
+	let _data = SharedDataDir::at(&data_dir);
 	let sessions_dir = crate::directories::get_sessions_dir().expect("sessions dir");
 	std::fs::create_dir_all(&sessions_dir).expect("create sessions dir");
 
@@ -312,9 +310,8 @@ fn read_agent_snapshot_parses_summary_and_last_action() {
 #[tokio::test]
 #[serial_test::serial]
 async fn detail_card_uses_snapshot_for_finished_job() {
-	let _env = EnvGuard::new(&[DATA_DIR_KEY]);
 	let data_dir = sandbox("detail");
-	std::env::set_var(DATA_DIR_KEY, &data_dir);
+	let _data = SharedDataDir::at(&data_dir);
 	let sessions_dir = crate::directories::get_sessions_dir().expect("sessions dir");
 	std::fs::create_dir_all(&sessions_dir).expect("create sessions dir");
 	write_snapshot(
@@ -362,9 +359,7 @@ async fn detail_card_uses_snapshot_for_finished_job() {
 #[tokio::test]
 #[serial_test::serial]
 async fn saved_agent_history_and_main_cost_survive_a_fresh_runtime() {
-	let dir = tempfile::tempdir().unwrap();
-	let _env = EnvGuard::new(&["OCTOMIND_DATA_DIR"]);
-	std::env::set_var("OCTOMIND_DATA_DIR", dir.path());
+	let _data = SharedDataDir::new();
 	let owner = "resume-accounting-history".to_string();
 	crate::session::context::with_session_id(owner.clone(), async {
 		tap_runs::init_for_session();
@@ -380,6 +375,7 @@ async fn saved_agent_history_and_main_cost_survive_a_fresh_runtime() {
 					cache_read_tokens: 50,
 					cost: 1.57457,
 				}),
+				model: None,
 			},
 		));
 		let mut session = crate::session::chat::session::ChatSession::for_tests(Vec::new());
@@ -451,6 +447,7 @@ async fn historical_running_jobs_are_unattached_and_live_runs_are_not_counted_tw
 					cache_read_tokens: 0,
 					cost: 0.25,
 				}),
+				model: None,
 			},
 		));
 		let history = tap_runs::list_jobs();
@@ -471,6 +468,7 @@ async fn historical_running_jobs_are_unattached_and_live_runs_are_not_counted_tw
 					cache_read_tokens: 0,
 					cost: 0.75,
 				}),
+				model: None,
 			},
 		));
 		let stats = get_agents_stats(&history).unwrap();
@@ -505,4 +503,63 @@ async fn history_capture_uses_the_owner_even_under_another_session_context() {
 	.await;
 	tap_runs::clear_for_session(&first);
 	tap_runs::clear_for_session(&second);
+}
+
+/// Drop the session's tap jobs when the test ends, panic or not.
+struct JobsGuard(String);
+
+impl Drop for JobsGuard {
+	fn drop(&mut self) {
+		tap_runs::clear_for_session(&self.0);
+	}
+}
+
+#[tokio::test]
+async fn active_status_lists_only_running_jobs_newest_first() {
+	let owner = "active-agents-status".to_string();
+	crate::session::context::with_session_id(owner.clone(), async {
+		let _jobs = JobsGuard(owner.clone());
+		tap_runs::init_for_session();
+
+		let mut old = job(
+			"active-old",
+			TapJobStatus::Running,
+			TapLiveState {
+				last_action: Some("old step".into()),
+				..Default::default()
+			},
+		);
+		old.started_at = SystemTime::now() - std::time::Duration::from_secs(600);
+		tap_runs::register_job(old);
+
+		let mut new = job(
+			"active-new",
+			TapJobStatus::Running,
+			TapLiveState {
+				last_action: Some("new step".into()),
+				..Default::default()
+			},
+		);
+		new.started_at = SystemTime::now() - std::time::Duration::from_secs(5);
+		tap_runs::register_job(new);
+
+		// A finished job is not active, whatever it did while it ran.
+		tap_runs::register_job(job("active-done", TapJobStatus::Done, TapLiveState::default()));
+
+		let active = active_agents_status();
+
+		assert_eq!(active.len(), 2, "only running jobs are active: {active:?}");
+		assert_eq!(active[0]["id"], "active-new", "newest first: {active:?}");
+		assert_eq!(active[1]["id"], "active-old");
+		assert_eq!(active[0]["status"], "running");
+		assert_eq!(active[0]["source"], "tap");
+		assert_eq!(active[0]["role"], "developer:general");
+		assert_eq!(active[0]["last_action"], "new step");
+		assert_eq!(active[1]["last_action"], "old step");
+		// No live usage and no session file: the cost stays unknown, not zero.
+		assert!(active[0]["cost"].is_null(), "cost: {}", active[0]["cost"]);
+		assert!(active[0]["elapsed_secs"].as_u64().expect("elapsed") >= 5);
+		assert!(active[1]["elapsed_secs"].as_u64().expect("elapsed") >= 600);
+	})
+	.await;
 }

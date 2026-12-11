@@ -530,15 +530,18 @@ fn case12_compression_moves_second_marker_to_latest_preserved_message() {
 }
 
 #[test]
+#[serial_test::serial]
 fn generate_session_name_format() {
-	// Format: YYMMDD-<basename>-HHMM-sessionN. The basename is the working
-	// directory name and may itself contain dashes, so parse from the ends
-	// instead of by dash position.
+	let _data = crate::directories::test_support::SharedDataDir::new();
+	// Format: YYMMDD-<basename>-HHMM-<adjective>-<noun>. The basename is
+	// the working directory name and may itself contain dashes, so parse from the
+	// ends instead of by dash position.
 	let name = generate_session_name().unwrap();
-	let parts: Vec<&str> = name.split('-').collect();
+	let stem = octolib::utils::scoped_id::strip_name(&name).expect("ends in two handle words");
+	let parts: Vec<&str> = stem.split('-').collect();
 	assert!(
-		parts.len() >= 4,
-		"session name should have at least 4 dash-separated parts, got: {name}"
+		parts.len() >= 3,
+		"session name should have at least 3 dash-separated parts before its handle, got: {name}"
 	);
 
 	// First part: YYMMDD (6 digits)
@@ -550,25 +553,22 @@ fn generate_session_name_format() {
 	);
 
 	// Middle: basename (directory name, non-empty, may contain dashes)
-	let basename = parts[1..parts.len() - 2].join("-");
+	let basename = parts[1..parts.len() - 1].join("-");
 	assert!(!basename.is_empty(), "basename should not be empty");
 
-	// Second-to-last part: HHMM (4 digits)
-	let time_part = parts[parts.len() - 2];
+	// Last part before the handle: HHMM (4 digits)
+	let time_part = parts[parts.len() - 1];
 	assert_eq!(time_part.len(), 4, "time part should be 4 chars, got: {time_part}");
 	assert!(
 		time_part.chars().all(|c| c.is_ascii_digit()),
 		"time part should be all digits, got: {time_part}"
 	);
 
-	assert!(
-		parts
-			.last()
-			.unwrap()
-			.strip_prefix("session")
-			.unwrap()
-			.parse::<u64>()
-			.unwrap() > 0
-	);
 	assert_ne!(name, generate_session_name().unwrap());
+}
+
+#[test]
+fn spending_stop_names_the_threshold_that_stopped_the_turn() {
+	assert_eq!(SpendingStop::Session.to_string(), "session");
+	assert_eq!(SpendingStop::Request.to_string(), "request");
 }

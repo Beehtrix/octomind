@@ -75,7 +75,7 @@ pub use roles::*;
 // Agent configuration - removed, now uses LayerConfig directly
 
 // Current config version - increment when making breaking changes
-pub const CURRENT_CONFIG_VERSION: u32 = 36;
+pub const CURRENT_CONFIG_VERSION: u32 = 38;
 
 /// Accepted only for old configs and tap manifests; remove in a later release.
 pub(crate) const DEPRECATED_SAMPLING_KEYS: [&str; 3] = ["temperature", "top_p", "top_k"];
@@ -194,7 +194,7 @@ impl Default for CompressionAttentionConfig {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CompressionConfig {
 	/// Absolute token threshold at which compression becomes eligible (0 = disabled).
-	/// This is the only compression knob: how deep each compression goes is
+	/// How deep each compression goes is
 	/// computed at runtime from the measured session growth rate and the context
 	/// ceiling (min of max_session_tokens_threshold and the model's usable window).
 	pub threshold: usize,
@@ -212,6 +212,8 @@ pub struct CompressionConfig {
 	/// Compact the conversation when a user message arrives after the provider's
 	/// prompt cache has expired and the cost math says the fold saves money.
 	pub idle: bool,
+	/// Allow a confirmed intermediate plan advance to prompt an early cost check.
+	pub plan: bool,
 	/// Evidence-grounded causal attention around conversation compression.
 	/// Defaulted defensively for development configs already stamped with the
 	/// current unreleased schema version; released older configs are migrated.
@@ -521,6 +523,12 @@ impl McpConfig {
 		self.servers.is_empty() && self.allowed_tools.is_empty()
 	}
 
+	/// The longest one hold of the wait tool lasts, in seconds: at least one,
+	/// and a day at most, as Anthropic's `max_wait_seconds` allows.
+	pub fn wait_limit(&self) -> u32 {
+		self.async_max_wait_seconds.clamp(1, 86_400) as u32
+	}
+
 	/// Get all servers from the registry (for populating role configs)
 	/// Now relies entirely on config - no more runtime injection
 	pub fn get_all_servers(&self) -> Vec<McpServerConfig> {
@@ -541,6 +549,8 @@ impl McpConfig {
 		servers: std::collections::HashMap<String, McpServerConfig>,
 		allowed_tools: Option<Vec<String>>,
 		code_mode: bool,
+		async_yield_seconds: u64,
+		async_max_wait_seconds: u64,
 	) -> Self {
 		// Convert HashMap to Vec, ensuring names match keys
 		let servers_vec: Vec<McpServerConfig> = servers
@@ -601,6 +611,8 @@ impl McpConfig {
 			servers: servers_vec,
 			allowed_tools: allowed_tools.unwrap_or_default(),
 			code_mode,
+			async_yield_seconds,
+			async_max_wait_seconds,
 		}
 	}
 }

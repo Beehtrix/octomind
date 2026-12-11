@@ -193,6 +193,37 @@ fn dynamic_parallel_validates() {
 }
 
 #[test]
+fn dynamic_parallel_template_with_count_fails() {
+	let wf = parse(
+		r#"
+			name = "wf"
+			[[steps]]
+			name = "plan"
+			role = "researcher:general"
+			prompt = "List tasks in <task>..</task>:\n{{input}}"
+			[[steps]]
+			name = "research"
+			parallel = true
+			source = "plan"
+			match = "(?s)<task>(.*?)</task>"
+			  [[steps.run]]
+			  name = "researcher"
+			  role = "researcher:general"
+			  count = 3
+			  prompt = "Research:\n{{research}}"
+			[[steps]]
+			name = "summary"
+			role = "developer"
+			prompt = "Summarize:\n{{researcher}}"
+			"#,
+	);
+	let err = validate(&wf).expect_err("count on a dynamic parallel template must be rejected");
+	let msg = err.to_string();
+	assert!(msg.contains("dynamic parallel 'research'"), "got: {msg}");
+	assert!(msg.contains("must not set count"), "got: {msg}");
+}
+
+#[test]
 fn dynamic_parallel_requires_single_template() {
 	let wf = parse(
 		r#"
@@ -845,6 +876,47 @@ fn condition_requires_contains_or_matches() {
 	);
 }
 
+#[test]
+fn condition_rejects_empty_contains_or_matches() {
+	for condition in [
+		Condition {
+			output: None,
+			contains: Some(String::new()),
+			matches: None,
+		},
+		Condition {
+			output: None,
+			contains: None,
+			matches: Some(String::new()),
+		},
+	] {
+		let err = validate_condition("edge 'a -> b'", &condition).expect_err("empty pattern must fail");
+		assert!(err.to_string().contains("must not be empty"), "got: {err}");
+	}
+}
+
+#[test]
+fn condition_accepts_non_empty_contains_and_matches() {
+	validate_condition(
+		"edge 'a -> b'",
+		&Condition {
+			output: None,
+			contains: Some("PASS".into()),
+			matches: None,
+		},
+	)
+	.expect("non-empty contains validates");
+	validate_condition(
+		"edge 'a -> b'",
+		&Condition {
+			output: None,
+			contains: None,
+			matches: Some("PA+SS".into()),
+		},
+	)
+	.expect("non-empty matches validates");
+}
+
 // ── reserved and empty step names ───────────────────────────────────────────
 
 #[test]
@@ -1073,6 +1145,96 @@ fn empty_model_and_workdir_are_rejected() {
 	);
 	let err = validate(&bad_workdir).expect_err("empty workdir must fail");
 	assert!(err.to_string().contains("workdir must not be empty"), "got: {err}");
+}
+
+#[test]
+fn empty_role_is_rejected() {
+	for role in ["", "   "] {
+		let wf = parse(&format!(
+			r#"
+			name = "wf"
+			[[steps]]
+			name = "s1"
+			role = "{role}"
+			prompt = "{{{{input}}}}"
+			"#
+		));
+		let err = validate(&wf).expect_err("empty role must fail");
+		assert!(
+			err.to_string().contains("step 's1': role must not be empty"),
+			"got: {err}"
+		);
+	}
+}
+
+#[test]
+fn empty_role_is_rejected_in_every_block_kind() {
+	// One sub-step named "bad" with a blank role per block kind: static
+	// parallel, dynamic parallel (the per-item template), loop, conditional.
+	let blocks = [
+		r#"
+		parallel = true
+		name = "blk"
+		[[steps.run]]
+		name = "ok"
+		role = "developer"
+		prompt = "{{first}}"
+		[[steps.run]]
+		name = "bad"
+		role = ""
+		prompt = "{{first}}"
+		"#,
+		r#"
+		parallel = true
+		name = "blk"
+		source = "first"
+		match = "(.+)"
+		[[steps.run]]
+		name = "bad"
+		role = ""
+		prompt = "{{blk}}"
+		"#,
+		r#"
+		loop = true
+		name = "blk"
+		max_iterations = 2
+		[steps.exit_when]
+		contains = "done"
+		[[steps.run]]
+		name = "bad"
+		role = ""
+		prompt = "{{first}}"
+		"#,
+		r#"
+		conditional = true
+		name = "blk"
+		on_match = ["bad"]
+		[steps.condition]
+		contains = "go"
+		[[steps.run]]
+		name = "bad"
+		role = ""
+		prompt = "{{first}}"
+		"#,
+	];
+	for block in blocks {
+		let wf = parse(&format!(
+			r#"
+			name = "wf"
+			[[steps]]
+			name = "first"
+			role = "developer"
+			prompt = "{{{{input}}}}"
+			[[steps]]
+			{block}
+			"#
+		));
+		let err = validate(&wf).expect_err("empty sub-step role must fail");
+		assert!(
+			err.to_string().contains("step 'bad': role must not be empty"),
+			"got: {err}\nblock: {block}"
+		);
+	}
 }
 
 #[test]

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Implementation of a command completer for reedline
+// Command completer for the interactive input box
 use crate::config::ReasoningEffortConfig;
 use crate::session::chat::session::commands::CopyScope;
 use fuzzy_matcher::skim::SkimMatcherV2;
@@ -55,19 +55,6 @@ impl MediaKind {
 	}
 }
 
-/// Names, with the leading slash, of the commands plugins provide for the
-/// session in scope. Empty outside a session scope; the terminal reads its line
-/// on a blocking thread, which has a scope only when the caller sets one.
-pub(crate) fn plugin_command_names() -> Vec<String> {
-	let Some(session_id) = crate::session::context::current_session_id() else {
-		return Vec::new();
-	};
-	crate::plugins::commands(&session_id)
-		.into_iter()
-		.map(|command| format!("/{}", command.spec.name))
-		.collect()
-}
-
 pub(crate) struct CommandCompleter<'a> {
 	commands: Vec<String>,
 	config: &'a crate::config::Config,
@@ -77,13 +64,8 @@ pub(crate) struct CommandCompleter<'a> {
 impl<'a> CommandCompleter<'a> {
 	pub(crate) fn new(config: &'a crate::config::Config, role: &'a str) -> Self {
 		let mut commands: Vec<String> = crate::session::chat::COMMANDS.iter().map(|&s| s.to_string()).collect();
-		commands.extend(plugin_command_names());
+		commands.extend(crate::session::chat::plugin_command_names());
 		Self { commands, config, role }
-	}
-
-	/// Get available context filters for /context command — also the set `handle_context` accepts
-	pub(crate) fn get_context_filters() -> Vec<&'static str> {
-		vec!["all", "assistant", "user", "tool", "large"]
 	}
 
 	/// Get available MCP subcommands for /mcp command
@@ -91,11 +73,14 @@ impl<'a> CommandCompleter<'a> {
 		vec!["list", "info", "full", "health", "dump", "validate"]
 	}
 
-	/// Get available skill names for /skill completion (toggle by name).
-	fn get_skill_names() -> Vec<String> {
-		crate::mcp::runtime::skill::find_all_skills_with_details()
+	/// Get available skill names for /skill completion (toggle by reference).
+	fn get_skill_names(&self) -> Vec<String> {
+		// Completion can run off the session task.
+		let namespace = crate::session::context::current_session_domain()
+			.unwrap_or_else(|| crate::agent::registry::namespace_of(self.role).to_string());
+		crate::mcp::runtime::skill::find_all_skills_for_namespace(Some(&namespace))
 			.iter()
-			.map(|(meta, _)| meta.name.clone())
+			.map(|entry| entry.reference.clone())
 			.collect()
 	}
 
@@ -133,7 +118,7 @@ impl<'a> CommandCompleter<'a> {
 	/// Shares the sources `complete`/`hint` use so highlighting cannot drift.
 	pub(crate) fn argument_candidates(command: &str) -> Option<Vec<&'static str>> {
 		let candidates: Vec<&'static str> = match command {
-			"/context" => Self::get_context_filters(),
+			"/context" => crate::session::chat::context_filters(),
 			"/mcp" => Self::get_mcp_subcommands(),
 			"/loglevel" => Self::get_log_levels(),
 			"/status" => Self::get_status_filters(),
@@ -158,19 +143,6 @@ impl<'a> CommandCompleter<'a> {
 		};
 		let extension = extension.to_lowercase();
 		media.extensions().iter().any(|supported| *supported == extension)
-	}
-
-	/// Expand tilde (~) to home directory
-	pub(crate) fn expand_tilde(path: &str, home: Option<&Path>) -> PathBuf {
-		if let Some(home) = home {
-			if let Some(stripped) = path.strip_prefix("~/") {
-				return home.join(stripped);
-			}
-			if path == "~" {
-				return home.to_path_buf();
-			}
-		}
-		PathBuf::from(path)
 	}
 
 	fn find_at_query(line: &str, pos: usize) -> Option<(usize, &str)> {
@@ -228,7 +200,7 @@ impl<'a> CommandCompleter<'a> {
 		let dir = if prefix.is_empty() {
 			PathBuf::from(".")
 		} else {
-			Self::expand_tilde(prefix, dirs::home_dir().as_deref())
+			crate::directories::expand_tilde(prefix, dirs::home_dir().as_deref())
 		};
 
 		let name_lower = name.to_lowercase();
@@ -289,7 +261,7 @@ impl<'a> CommandCompleter<'a> {
 		}
 
 		// Expand tilde if present
-		let expanded_path = Self::expand_tilde(file_part, home);
+		let expanded_path = crate::directories::expand_tilde(file_part, home);
 		let expanded_str = expanded_path.to_string_lossy();
 
 		// If the path ends with a separator, list contents of that directory
@@ -459,7 +431,7 @@ impl<'a> CommandCompleter<'a> {
 
 impl<'a> CommandCompleter<'a> {
 	pub(crate) fn complete(&self, line: &str, pos: usize) -> (usize, Vec<Pair>) {
-		// Guard cursor position to nearest char boundary (reedline passes byte offsets)
+		// Guard cursor position to nearest char boundary (the input box passes byte offsets)
 		let pos = crate::utils::truncation::floor_char_boundary(line, pos.min(line.len()));
 		if let Some((start, query)) = Self::find_at_query(line, pos) {
 			let candidates = if Self::is_path_query(query) {
@@ -633,7 +605,7 @@ impl<'a> CommandCompleter<'a> {
 			// Extract the filter part up to cursor position
 			let filter_part = if pos > prefix_len { &line[prefix_len..pos] } else { "" };
 
-			let candidates: Vec<Pair> = Self::get_context_filters()
+			let candidates: Vec<Pair> = crate::session::chat::context_filters()
 				.iter()
 				.filter(|filter| filter.starts_with(filter_part))
 				.map(|filter| Pair {
@@ -666,7 +638,8 @@ impl<'a> CommandCompleter<'a> {
 			let prefix_len = skill_prefix.len();
 			let subcommand_part = if pos > prefix_len { &line[prefix_len..pos] } else { "" };
 
-			let candidates: Vec<Pair> = Self::get_skill_names()
+			let candidates: Vec<Pair> = self
+				.get_skill_names()
 				.iter()
 				.filter(|s| s.starts_with(subcommand_part))
 				.map(|s| Pair {
@@ -833,7 +806,7 @@ impl<'a> CommandCompleter<'a> {
 
 		// Special hint for /skill command
 		if line == "/skill" {
-			return Some(" [<name>|<page>|*pattern*]".to_string());
+			return Some(" [<name>|<ns/name>|<page>|*pattern*]".to_string());
 		}
 
 		// Special hint for /list command

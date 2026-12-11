@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::directories::test_support::SharedDataDir;
 use serial_test::serial;
 
 #[test]
@@ -412,35 +413,10 @@ fn retry_tracker_counts_and_resets() {
 	tracker.write().unwrap().clear();
 }
 
-/// Point `OCTOMIND_DATA_DIR` at a fresh tempdir so tap enumeration sees an
-/// empty tap set. Tests using it must be `#[serial]` (env is process-global).
-struct DataDirGuard {
-	previous: Option<std::ffi::OsString>,
-	_dir: tempfile::TempDir,
-}
-
-impl DataDirGuard {
-	fn new() -> Self {
-		let previous = std::env::var_os("OCTOMIND_DATA_DIR");
-		let dir = tempfile::tempdir().expect("failed to create tempdir");
-		std::env::set_var("OCTOMIND_DATA_DIR", dir.path());
-		Self { previous, _dir: dir }
-	}
-}
-
-impl Drop for DataDirGuard {
-	fn drop(&mut self) {
-		match self.previous.take() {
-			Some(v) => std::env::set_var("OCTOMIND_DATA_DIR", v),
-			None => std::env::remove_var("OCTOMIND_DATA_DIR"),
-		}
-	}
-}
-
 #[test]
 #[serial]
 fn init_pool_with_fresh_data_dir_yields_empty_pool_and_clears_retries() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 
 	// Seed a stale retry counter — init_pool must clear it (new session pool).
 	get_retry_tracker()
@@ -487,7 +463,7 @@ fn clear_pool_for_session_drops_only_that_session() {
 #[tokio::test]
 #[serial]
 async fn validators_report_failure_then_cap_after_max_retries() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let sid = "__skillauto_fail_valid".to_string();
 
 	// A tap skill whose validate script always fails with a marker on stderr.
@@ -496,8 +472,9 @@ async fn validators_report_failure_then_cap_after_max_retries() {
 		.join("taps")
 		.join("muvon")
 		.join("octomind-tap");
-	let skill_dir = tap.join("skills").join("skillauto-failing");
+	let skill_dir = tap.join("agents/developer/skills/skillauto-failing");
 	std::fs::create_dir_all(&skill_dir).expect("skill dir");
+	std::fs::write(tap.join("agents/developer/default.toml"), "").expect("agent manifest");
 	std::fs::write(
 		skill_dir.join("SKILL.md"),
 		"---\nname: skillauto-failing\ndescription: Test skill\n---\n\n# body\n",
@@ -511,7 +488,8 @@ async fn validators_report_failure_then_cap_after_max_retries() {
 	config.skills.auto_validation = true;
 	config.skills.validation_timeout = 10;
 	crate::session::context::set_session_config(&sid, &config);
-	crate::session::context::add_active_skill(&sid, "skillauto-failing");
+	crate::session::context::set_session_role(&sid, "developer");
+	crate::session::context::register_active_skill(&sid, "skillauto-failing", Some("developer"));
 	get_retry_tracker().write().unwrap().clear();
 
 	let failures = crate::session::context::with_session_id(sid.clone(), async {

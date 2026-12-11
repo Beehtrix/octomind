@@ -19,6 +19,7 @@
 
 use super::token_store::{clear_token, save_token, TokenMetadata};
 use super::*;
+use rmcp::model::{ElicitRequestParams, ElicitResult, ElicitationAction};
 use serial_test::serial;
 
 // ------------------------------------------------------------------
@@ -80,7 +81,7 @@ async fn get_access_token_returns_stored_valid_token_without_flow() {
 	let server = unique_server("oauth-valid");
 	store_token(&server, "stored-access-token", now_secs() + 3600).await;
 
-	let token = get_access_token(&server, false, || async { Ok(valid_config()) })
+	let token = get_access_token(&server, TokenMode::AllowSignIn, || async { Ok(valid_config()) })
 		.await
 		.expect("valid stored token must be returned");
 	assert_eq!(token.as_deref(), Some("stored-access-token"));
@@ -97,7 +98,7 @@ async fn get_access_token_expired_token_falls_through_to_flow() {
 
 	// Flow starts (no valid token) and aborts on the invalid config —
 	// proving the expired token was NOT returned.
-	let err = get_access_token(&server, false, || async { Ok(invalid_config()) })
+	let err = get_access_token(&server, TokenMode::AllowSignIn, || async { Ok(invalid_config()) })
 		.await
 		.unwrap_err();
 	assert!(err.to_string().contains("OAuth config validation failed"), "{err}");
@@ -113,7 +114,7 @@ async fn get_access_token_force_refresh_skips_valid_stored_token() {
 
 	// force_refresh bypasses the token check and goes straight to the flow,
 	// which aborts on the invalid config instead of returning the token.
-	let err = get_access_token(&server, true, || async { Ok(invalid_config()) })
+	let err = get_access_token(&server, TokenMode::ForceRefresh, || async { Ok(invalid_config()) })
 		.await
 		.unwrap_err();
 	assert!(err.to_string().contains("OAuth config validation failed"), "{err}");
@@ -126,7 +127,7 @@ async fn get_access_token_force_refresh_skips_valid_stored_token() {
 async fn get_access_token_missing_token_starts_flow() {
 	let server = unique_server("oauth-missing");
 
-	let err = get_access_token(&server, false, || async { Ok(invalid_config()) })
+	let err = get_access_token(&server, TokenMode::AllowSignIn, || async { Ok(invalid_config()) })
 		.await
 		.unwrap_err();
 	assert!(err.to_string().contains("OAuth config validation failed"), "{err}");
@@ -136,43 +137,50 @@ async fn get_access_token_missing_token_starts_flow() {
 // get_access_token — refresh-token grant
 // ------------------------------------------------------------------
 
+/// Consume the complete POST before replying: closing with unread request bytes can reset the connection.
+async fn read_token_request(sock: &mut tokio::net::TcpStream) -> String {
+	use tokio::io::AsyncReadExt;
+	let mut buf = Vec::new();
+	let mut tmp = [0u8; 4096];
+	let header_end = loop {
+		let n = sock.read(&mut tmp).await.expect("read");
+		assert!(n > 0, "client closed before sending headers");
+		buf.extend_from_slice(&tmp[..n]);
+		if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+			break pos + 4;
+		}
+	};
+	let headers = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+	let content_length: usize = headers
+		.lines()
+		.find_map(|l| l.strip_prefix("content-length:"))
+		.and_then(|v| v.trim().parse().ok())
+		.expect("content-length header");
+	while buf.len() < header_end + content_length {
+		let n = sock.read(&mut tmp).await.expect("read body");
+		assert!(n > 0, "client closed mid-body");
+		buf.extend_from_slice(&tmp[..n]);
+	}
+	String::from_utf8_lossy(&buf[header_end..header_end + content_length]).into_owned()
+}
+
 /// One-shot token endpoint: answers the first request with `status` + `body`
 /// and hands back the request body it received.
 async fn spawn_token_endpoint(status: &'static str, body: String) -> (String, tokio::task::JoinHandle<String>) {
-	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	use tokio::io::AsyncWriteExt;
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
 		.await
 		.expect("bind token stub");
 	let url = format!("http://{}/oauth/token", listener.local_addr().expect("addr"));
 	let handle = tokio::spawn(async move {
 		let (mut sock, _) = listener.accept().await.expect("accept");
-		let mut buf = Vec::new();
-		let mut tmp = [0u8; 4096];
-		let header_end = loop {
-			let n = sock.read(&mut tmp).await.expect("read");
-			assert!(n > 0, "client closed before sending headers");
-			buf.extend_from_slice(&tmp[..n]);
-			if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-				break pos + 4;
-			}
-		};
-		let headers = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
-		let content_length: usize = headers
-			.lines()
-			.find_map(|l| l.strip_prefix("content-length:"))
-			.and_then(|v| v.trim().parse().ok())
-			.expect("content-length header");
-		while buf.len() < header_end + content_length {
-			let n = sock.read(&mut tmp).await.expect("read body");
-			assert!(n > 0, "client closed mid-body");
-			buf.extend_from_slice(&tmp[..n]);
-		}
+		let request_body = read_token_request(&mut sock).await;
 		let response = format!(
 			"HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
 			body.len()
 		);
 		sock.write_all(response.as_bytes()).await.expect("write response");
-		String::from_utf8_lossy(&buf[header_end..header_end + content_length]).into_owned()
+		request_body
 	});
 	(url, handle)
 }
@@ -206,7 +214,7 @@ async fn get_access_token_renews_near_expiry_token_with_refresh_token() {
 	let mut config = valid_config();
 	config.token_url = token_url;
 
-	let token = get_access_token(&server, false, || async { Ok(config.clone()) })
+	let token = get_access_token(&server, TokenMode::AllowSignIn, || async { Ok(config.clone()) })
 		.await
 		.expect("refresh must succeed without a browser flow");
 	assert_eq!(token.as_deref(), Some("refreshed-token"));
@@ -241,7 +249,7 @@ async fn get_access_token_rejected_refresh_falls_back_to_sign_in() {
 	let mut config = invalid_config();
 	config.token_url = token_url;
 
-	let err = get_access_token(&server, false, || async { Ok(config.clone()) })
+	let err = get_access_token(&server, TokenMode::AllowSignIn, || async { Ok(config.clone()) })
 		.await
 		.unwrap_err();
 	assert!(err.to_string().contains("OAuth config validation failed"), "{err}");
@@ -252,7 +260,7 @@ async fn get_access_token_rejected_refresh_falls_back_to_sign_in() {
 }
 
 // ------------------------------------------------------------------
-// get_access_token_non_interactive — never reaches the browser flow
+// RefreshOnly — never reaches the browser flow
 // ------------------------------------------------------------------
 
 #[serial]
@@ -268,7 +276,7 @@ async fn non_interactive_token_renews_near_expiry_token() {
 	let mut config = valid_config();
 	config.token_url = token_url;
 
-	let token = get_access_token_non_interactive(&config, &server)
+	let token = get_access_token(&server, TokenMode::RefreshOnly, || async { Ok(config.clone()) })
 		.await
 		.expect("refresh");
 	assert_eq!(token.as_deref(), Some("refreshed-token"));
@@ -292,7 +300,7 @@ async fn non_interactive_token_rejected_refresh_yields_none_without_sign_in() {
 	let mut config = invalid_config();
 	config.token_url = token_url;
 
-	let token = get_access_token_non_interactive(&config, &server)
+	let token = get_access_token(&server, TokenMode::RefreshOnly, || async { Ok(config.clone()) })
 		.await
 		.expect("rejection is Ok(None), not an error");
 	assert_eq!(token, None);
@@ -401,7 +409,7 @@ async fn spawn_counting_token_endpoint(
 	status: &'static str,
 	body: &'static str,
 ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	use tokio::io::AsyncWriteExt;
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
 		.await
 		.expect("bind token stub");
@@ -411,8 +419,7 @@ async fn spawn_counting_token_endpoint(
 	tokio::spawn(async move {
 		while let Ok((mut sock, _)) = listener.accept().await {
 			counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-			let mut buf = vec![0u8; 8192];
-			let _ = sock.read(&mut buf).await;
+			read_token_request(&mut sock).await;
 			let response = format!(
 				"HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
 				body.len()
@@ -432,12 +439,16 @@ async fn rejected_refresh_deletes_token_and_is_not_retried() {
 	let mut config = valid_config();
 	config.token_url = token_url;
 
-	let token = get_access_token_non_interactive(&config, &server).await.unwrap();
+	let token = get_access_token(&server, TokenMode::RefreshOnly, || async { Ok(config.clone()) })
+		.await
+		.unwrap();
 	assert_eq!(token, None);
 	assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
 	assert!(token_store::load_token(&server).await.unwrap().is_none());
 
-	let token = get_access_token_non_interactive(&config, &server).await.unwrap();
+	let token = get_access_token(&server, TokenMode::RefreshOnly, || async { Ok(config.clone()) })
+		.await
+		.unwrap();
 	assert_eq!(token, None);
 	assert_eq!(
 		requests.load(std::sync::atomic::Ordering::SeqCst),
@@ -449,7 +460,7 @@ async fn rejected_refresh_deletes_token_and_is_not_retried() {
 #[serial]
 #[tokio::test]
 async fn rejected_refresh_keeps_token_another_process_renewed() {
-	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	use tokio::io::AsyncWriteExt;
 	let server = unique_server("oauth-refresh-raced");
 	store_refreshable_token(&server, now_secs() + 60).await;
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -459,8 +470,7 @@ async fn rejected_refresh_keeps_token_another_process_renewed() {
 	let renewed_elsewhere = server.clone();
 	tokio::spawn(async move {
 		let (mut sock, _) = listener.accept().await.expect("accept");
-		let mut buf = vec![0u8; 8192];
-		let _ = sock.read(&mut buf).await;
+		read_token_request(&mut sock).await;
 		// Another octomind process spent the single-use refresh token first and
 		// stored its replacement while this request was in flight.
 		save_token(
@@ -485,7 +495,9 @@ async fn rejected_refresh_keeps_token_another_process_renewed() {
 	let mut config = valid_config();
 	config.token_url = token_url;
 
-	let token = get_access_token_non_interactive(&config, &server).await.unwrap();
+	let token = get_access_token(&server, TokenMode::RefreshOnly, || async { Ok(config.clone()) })
+		.await
+		.unwrap();
 
 	assert_eq!(token.as_deref(), Some("renewed-elsewhere"));
 	let stored = token_store::load_token(&server)
@@ -507,8 +519,13 @@ async fn server_error_on_refresh_keeps_token() {
 	let mut config = valid_config();
 	config.token_url = token_url;
 
-	let token = get_access_token_non_interactive(&config, &server).await.unwrap();
-	assert_eq!(token, None);
+	let error = get_access_token(&server, TokenMode::AllowSignIn, || async { Ok(config.clone()) })
+		.await
+		.unwrap_err();
+	assert!(
+		format!("{error:#}").contains("503"),
+		"must report the refresh failure, not start sign-in: {error}"
+	);
 	assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
 	let stored = token_store::load_token(&server).await.unwrap().expect("token kept");
 	assert_eq!(stored.refresh_token.as_deref(), Some("stored-refresh-token"));
@@ -524,7 +541,11 @@ async fn invalid_scope_on_refresh_keeps_token() {
 	let (url, endpoint) = spawn_token_endpoint("400 Bad Request", r#"{"error":"invalid_scope"}"#.into()).await;
 	let mut config = valid_config();
 	config.token_url = url;
-	assert_eq!(get_access_token_non_interactive(&config, &server).await.unwrap(), None);
+	assert!(
+		get_access_token(&server, TokenMode::RefreshOnly, || async { Ok(config.clone()) })
+			.await
+			.is_err()
+	);
 	endpoint.await.unwrap();
 	assert_eq!(
 		load_token(&server)
@@ -559,8 +580,372 @@ async fn invalid_client_on_refresh_deletes_registration() {
 	let mut config = valid_config();
 	config.token_url = token_url;
 
-	let token = get_access_token_non_interactive(&config, &server).await.unwrap();
+	let token = get_access_token(&server, TokenMode::RefreshOnly, || async { Ok(config.clone()) })
+		.await
+		.unwrap();
 	assert_eq!(token, None);
 	assert!(token_store::load_registration(&server).await.unwrap().is_none());
 	assert!(token_store::load_token(&server).await.unwrap().is_none());
+}
+
+/// Launch a second copy of this test in a different cwd, sharing only the fake keystore.
+#[tokio::test]
+async fn processes_share_one_refresh() {
+	const SERVER: &str = "cross-process-rotation";
+	const ENDPOINT: &str = "OCTOMIND_TEST_REFRESH_ENDPOINT";
+	let mut config = valid_config();
+	if let Ok(url) = std::env::var(ENDPOINT) {
+		config.token_url = url;
+		let token = get_access_token(SERVER, TokenMode::AllowSignIn, || async { Ok(config.clone()) })
+			.await
+			.unwrap();
+		assert_eq!(token.as_deref(), Some("renewed"));
+		return;
+	}
+
+	use tokio::io::AsyncWriteExt;
+	store_refreshable_token(SERVER, 1).await;
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	config.token_url = format!("http://{}/token", listener.local_addr().unwrap());
+	let cwd = tempfile::tempdir().unwrap();
+	let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+		.args(["--exact", "mcp::oauth::mod_tests::processes_share_one_refresh"])
+		.env("OCTOMIND_TEST_KEYSTORE_PID", std::process::id().to_string())
+		.env(ENDPOINT, &config.token_url)
+		.current_dir(cwd.path())
+		.kill_on_drop(true)
+		.spawn()
+		.unwrap();
+
+	let (mut request, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+		.await
+		.expect("child must refresh")
+		.unwrap();
+	read_token_request(&mut request).await;
+	// Poll the parent's lookup while the child's refresh request is still in flight.
+	let lookup = get_access_token(SERVER, TokenMode::RefreshOnly, || async { Ok(config.clone()) });
+	tokio::pin!(lookup);
+	let duplicate = tokio::time::timeout(std::time::Duration::from_millis(150), async {
+		tokio::select! {
+			_ = listener.accept() => panic!("both processes spent the same refresh token"),
+			_ = &mut lookup => panic!("parent returned before renewal"),
+		}
+	})
+	.await;
+	assert!(duplicate.is_err());
+	let body = r#"{"access_token":"renewed","refresh_token":"rotated","token_type":"Bearer","expires_in":3600}"#;
+	request
+		.write_all(
+			format!(
+				"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+				body.len()
+			)
+			.as_bytes(),
+		)
+		.await
+		.unwrap();
+	drop(request);
+	drop(listener);
+	assert_eq!(lookup.await.unwrap().as_deref(), Some("renewed"));
+	assert!(child.wait().await.unwrap().success());
+	assert_eq!(
+		load_token(SERVER).await.unwrap().unwrap().refresh_token.as_deref(),
+		Some("rotated")
+	);
+}
+
+// ------------------------------------------------------------------
+// Client-answered sign-in — the browser flow driven end to end
+// ------------------------------------------------------------------
+
+/// Upper bound for any single await — a hang fails fast.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Enable debug logging on this thread so `log_debug!` arguments are evaluated
+/// (they sit behind `is_debug_enabled()`).
+fn enable_debug_logging() {
+	let mut config: crate::config::Config =
+		toml::from_str(include_str!("../../../config-templates/default.toml")).expect("parse default config template");
+	config.log_level = crate::config::LogLevel::Debug;
+	crate::config::set_thread_config(&config);
+}
+
+/// A session answered by a client, with the channel its frames arrive on.
+fn client_session(session: &str) -> tokio::sync::mpsc::UnboundedReceiver<crate::protocol::ServerMessage> {
+	let (frames_tx, frames) = tokio::sync::mpsc::unbounded_channel();
+	crate::session::context::set_notification_sender_for_session(&session.to_string(), frames_tx);
+	crate::mcp::elicitation::set_answerer(session, Some(crate::mcp::elicitation::Answerer::Client));
+	frames
+}
+
+fn forget(session: &str) {
+	crate::session::context::clear_notification_sender_for_session(&session.to_string());
+	crate::mcp::elicitation::clear_session(session);
+}
+
+async fn next_question(
+	frames: &mut tokio::sync::mpsc::UnboundedReceiver<crate::protocol::ServerMessage>,
+) -> crate::protocol::ElicitationPayload {
+	match tokio::time::timeout(WAIT, frames.recv()).await {
+		Ok(Some(crate::protocol::ServerMessage::Elicitation(question))) => question,
+		other => panic!("expected an elicitation frame, got {other:?}"),
+	}
+}
+
+/// Act as the browser: send the callback request the authorization server redirects to.
+async fn send_callback(callback_url: &str, query: &str) -> String {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	let url = Url::parse(callback_url).expect("callback url");
+	let addr = format!("{}:{}", url.host_str().expect("host"), url.port().expect("port"));
+	let mut client = tokio::net::TcpStream::connect(&addr)
+		.await
+		.expect("connect to the callback server");
+	let request = format!("GET {}{} HTTP/1.1\r\nHost: {addr}\r\n\r\n", url.path(), query);
+	client
+		.write_all(request.as_bytes())
+		.await
+		.expect("write callback request");
+	let mut buf = vec![0u8; 8192];
+	let n = client.read(&mut buf).await.expect("read callback response");
+	String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// The authorization URL a client was shown, with the state its callback must echo back.
+fn sign_in_url(question: &crate::protocol::ElicitationPayload) -> (String, HashMap<String, String>) {
+	let url = match &question.params {
+		ElicitRequestParams::UrlElicitationParams { url, message, .. } => {
+			assert!(message.contains(&question.server), "{message}");
+			url.clone()
+		}
+		other => panic!("expected a URL elicitation, got {other:?}"),
+	};
+	let parsed = Url::parse(&url).expect("authorization url");
+	let params: HashMap<String, String> = parsed
+		.query_pairs()
+		.map(|(key, value)| (key.to_string(), value.to_string()))
+		.collect();
+	(url, params)
+}
+
+#[serial]
+#[tokio::test]
+async fn get_access_token_signs_in_when_the_client_accepts() {
+	let server = unique_server("oauth-signin");
+	let session = unique_server("oauth-signin-session");
+	let (token_url, endpoint) = spawn_token_endpoint(
+		"200 OK",
+		r#"{"access_token":"signed-in-token","token_type":"Bearer","expires_in":3600}"#.to_string(),
+	)
+	.await;
+	let mut config = valid_config();
+	config.token_url = token_url;
+	// Port 0: the callback server binds whatever the OS gives it and the
+	// authorization URL carries that real address.
+	config.callback_url = "http://127.0.0.1:0/oauth/callback".to_string();
+
+	let mut frames = client_session(&session);
+	let flow = crate::session::context::with_session_id(
+		session.clone(),
+		get_access_token(&server, TokenMode::AllowSignIn, || async { Ok(config.clone()) }),
+	);
+	let browser = async {
+		let question = next_question(&mut frames).await;
+		let (url, params) = sign_in_url(&question);
+		assert!(url.starts_with("https://auth.example.com/oauth/authorize"), "{url}");
+		let callback_url = params["redirect_uri"].clone();
+		assert_ne!(callback_url, config.callback_url, "the bound port must replace port 0");
+		assert_eq!(params["code_challenge_method"], "S256");
+		assert!(crate::mcp::elicitation::resolve(
+			&session,
+			&question.id,
+			ElicitResult::new(ElicitationAction::Accept)
+		));
+		send_callback(&callback_url, &format!("?code=the-code&state={}", params["state"])).await
+	};
+
+	let (flow_result, page) = tokio::join!(flow, browser);
+
+	assert!(page.contains("OK - Authorization Successful"), "{page}");
+	let token = flow_result.expect("sign-in").expect("token");
+	assert_eq!(token, "signed-in-token");
+
+	// The exchanged token is stored under the server name the lookups use.
+	let stored = token_store::load_token(&server).await.unwrap().expect("token stored");
+	assert_eq!(stored.access_token, "signed-in-token");
+	endpoint.await.expect("token exchange served");
+
+	clear_token(&server, false, None, None, None).await.unwrap();
+	forget(&session);
+}
+
+#[serial]
+#[tokio::test]
+async fn get_access_token_reports_an_error_callback() {
+	let server = unique_server("oauth-signin-error");
+	let session = unique_server("oauth-signin-error-session");
+	let mut config = valid_config();
+	config.callback_url = "http://127.0.0.1:0/oauth/callback".to_string();
+
+	let mut frames = client_session(&session);
+	let flow = crate::session::context::with_session_id(
+		session.clone(),
+		get_access_token(&server, TokenMode::AllowSignIn, || async { Ok(config.clone()) }),
+	);
+	let browser = async {
+		let question = next_question(&mut frames).await;
+		let (_, params) = sign_in_url(&question);
+		assert!(crate::mcp::elicitation::resolve(
+			&session,
+			&question.id,
+			ElicitResult::new(ElicitationAction::Accept)
+		));
+		send_callback(&params["redirect_uri"], "?error=access_denied&error_description=Nope").await
+	};
+
+	let (flow_result, page) = tokio::join!(flow, browser);
+
+	assert!(page.contains("ERROR - Authorization Failed"), "{page}");
+	let err = flow_result.expect_err("a denied authorization is an error");
+	assert_eq!(err.to_string(), "OAuth failed: access_denied - Nope");
+	assert_eq!(token_store::load_token(&server).await.unwrap(), None);
+
+	forget(&session);
+}
+
+#[serial]
+#[tokio::test]
+async fn get_access_token_reports_an_error_callback_without_a_description() {
+	let server = unique_server("oauth-signin-error-nodesc");
+	let session = unique_server("oauth-signin-error-nodesc-session");
+	let mut config = valid_config();
+	config.callback_url = "http://127.0.0.1:0/oauth/callback".to_string();
+
+	let mut frames = client_session(&session);
+	let flow = crate::session::context::with_session_id(
+		session.clone(),
+		get_access_token(&server, TokenMode::AllowSignIn, || async { Ok(config.clone()) }),
+	);
+	let browser = async {
+		let question = next_question(&mut frames).await;
+		let (_, params) = sign_in_url(&question);
+		assert!(crate::mcp::elicitation::resolve(
+			&session,
+			&question.id,
+			ElicitResult::new(ElicitationAction::Accept)
+		));
+		// RFC 6749 §5.2 makes error_description optional: the code stands alone.
+		send_callback(&params["redirect_uri"], "?error=access_denied").await
+	};
+
+	let (flow_result, page) = tokio::join!(flow, browser);
+
+	assert!(page.contains("ERROR - Authorization Failed"), "{page}");
+	let err = flow_result.expect_err("a denied authorization is an error");
+	assert_eq!(err.to_string(), "OAuth failed: access_denied");
+	assert_eq!(token_store::load_token(&server).await.unwrap(), None);
+
+	forget(&session);
+}
+
+#[serial]
+#[tokio::test]
+async fn get_access_token_reports_an_error_callback_with_an_empty_description() {
+	let server = unique_server("oauth-signin-error-emptydesc");
+	let session = unique_server("oauth-signin-error-emptydesc-session");
+	let mut config = valid_config();
+	config.callback_url = "http://127.0.0.1:0/oauth/callback".to_string();
+
+	let mut frames = client_session(&session);
+	let flow = crate::session::context::with_session_id(
+		session.clone(),
+		get_access_token(&server, TokenMode::AllowSignIn, || async { Ok(config.clone()) }),
+	);
+	let browser = async {
+		let question = next_question(&mut frames).await;
+		let (_, params) = sign_in_url(&question);
+		assert!(crate::mcp::elicitation::resolve(
+			&session,
+			&question.id,
+			ElicitResult::new(ElicitationAction::Accept)
+		));
+		// The callback server yields `Some("")` for a present but empty value,
+		// which says nothing the code does not.
+		send_callback(&params["redirect_uri"], "?error=access_denied&error_description=").await
+	};
+
+	let (flow_result, page) = tokio::join!(flow, browser);
+
+	assert!(page.contains("ERROR - Authorization Failed"), "{page}");
+	let err = flow_result.expect_err("a denied authorization is an error");
+	assert_eq!(err.to_string(), "OAuth failed: access_denied");
+	assert_eq!(token_store::load_token(&server).await.unwrap(), None);
+
+	forget(&session);
+}
+
+#[serial]
+#[tokio::test]
+async fn get_access_token_returns_none_when_the_client_declines() {
+	let server = unique_server("oauth-signin-declined");
+	let session = unique_server("oauth-signin-declined-session");
+	let mut config = valid_config();
+	config.callback_url = "http://127.0.0.1:0/oauth/callback".to_string();
+
+	let mut frames = client_session(&session);
+	let flow = crate::session::context::with_session_id(
+		session.clone(),
+		get_access_token(&server, TokenMode::AllowSignIn, || async { Ok(config.clone()) }),
+	);
+	let client = async {
+		let question = next_question(&mut frames).await;
+		assert!(crate::mcp::elicitation::resolve(
+			&session,
+			&question.id,
+			ElicitResult::new(ElicitationAction::Decline)
+		));
+	};
+
+	let (flow_result, ()) = tokio::join!(flow, client);
+
+	assert_eq!(flow_result.expect("a declined sign-in is not an error"), None);
+	assert_eq!(token_store::load_token(&server).await.unwrap(), None);
+
+	forget(&session);
+}
+
+#[tokio::test]
+async fn start_oauth_flow_uses_the_terminal_channel_for_an_interactive_session() {
+	let session = unique_server("oauth-terminal-session");
+	crate::mcp::elicitation::set_answerer(&session, Some(crate::mcp::elicitation::Answerer::Terminal));
+	// The callback port is already taken: the flow picks the terminal channel and
+	// then fails to bind — before any browser is opened.
+	let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+	let port = taken.local_addr().expect("address").port();
+	let mut config = valid_config();
+	config.callback_url = format!("http://127.0.0.1:{port}/oauth/callback");
+
+	let err = crate::session::context::with_session_id(session.clone(), start_oauth_flow(&config, "srv"))
+		.await
+		.expect_err("the callback port is taken");
+
+	// An interactive session with a terminal answerer goes ahead instead of refusing.
+	assert!(!is_sign_in_unavailable(&err), "{err}");
+	assert!(!err.to_string().contains("callback_url"), "{err}");
+	crate::mcp::elicitation::clear_session(&session);
+	drop(taken);
+}
+
+#[serial]
+#[tokio::test]
+async fn get_access_token_returns_stored_token_with_debug_logging_enabled() {
+	enable_debug_logging();
+	let server = unique_server("oauth-valid-debug");
+	store_token(&server, "debug-stored-token", now_secs() + 3600).await;
+
+	let token = get_access_token(&server, TokenMode::AllowSignIn, || async { Ok(valid_config()) })
+		.await
+		.expect("valid stored token must be returned");
+	assert_eq!(token.as_deref(), Some("debug-stored-token"));
+
+	clear_token(&server, false, None, None, None).await.unwrap();
 }

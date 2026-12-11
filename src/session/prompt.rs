@@ -34,11 +34,20 @@ pub async fn create_system_prompt(project_dir: &Path, config: &crate::config::Co
 	prompt.push_str("\n\n<important>");
 
 	if has_tap_tool {
+		prompt.push_str("\n<delegation>\n");
+		if config_for_role.mcp.code_mode {
+			if functions.iter().any(|f| f.name == crate::mcp::code::TOOL_NAME) {
+				prompt.push_str("Use tools in the code catalog without enabling a capability. ");
+			}
+			if functions.iter().any(|f| f.name == "capability") {
+				prompt.push_str("Use capability discovery or activation only for missing functionality. ");
+			}
+		} else {
+			prompt.push_str("Missing a tool that fits your role → capability(action=\"discover\"|\"enable\", …) to activate it (no handoff). ");
+		}
 		prompt.push_str(
-			"\n<delegation>\n\
-		Missing a tool that fits your role → capability(action=\"discover\"|\"enable\", …) to activate it (no handoff). \
-		Task outside your role → tap(action=\"run\", prompt=\"…\") to hand off; the agent is matched from the prompt. \
-		A failed handoff → do not relaunch it unchanged: complete the task with the tools you have, or report the blocker.\n\
+			"For a handoff, use tap(action=\"run\", prompt=\"…\"). If the user or your instructions name a role, pass it in `role`; omit it for automatic matching. \
+		If a named handoff fails, report Tap's error instead of switching to the CLI or another role. Do not relaunch a failed call unchanged.\n\
 		</delegation>",
 		);
 	}
@@ -98,6 +107,7 @@ pub async fn create_system_prompt(project_dir: &Path, config: &crate::config::Co
 	if let Some(section) = no_reply_section(config) {
 		prompt.push_str(&section);
 	}
+	prompt.push_str(&spending_section(config));
 
 	let commit_attribution = config.commit_attribution.trim();
 	if !commit_attribution.is_empty() {
@@ -116,7 +126,7 @@ pub async fn create_system_prompt(project_dir: &Path, config: &crate::config::Co
 
 /// Rules for every run nobody can answer mid-run: a question or a plan waiting
 /// for approval would end it with the work undone.
-const NO_REPLY_RULES: &str = "Do not stop to ask or wait for confirmation, approval, clarification or guidance, even where your other rules say to: take the most reasonable reading, finish the task, and state your assumptions in the final message. A step reserved for the user's explicit yes (irreversible or outward: delete, deploy, send, publish, pay) stays undone unless the request names that exact step: skip it and report it. A plan awaiting approval is not such a step: proceed with it. When the task cannot go on without something no reasonable reading supplies, state exactly what is missing and stop.";
+const NO_REPLY_RULES: &str = "Do not stop to ask or wait for confirmation, approval, clarification or guidance, even where your other rules say to: take the most reasonable reading, finish the task, and state your assumptions in the final message. A step reserved for the user's explicit yes (irreversible or outward: delete, deploy, send, publish, pay) stays undone unless the request names that exact step: skip it and report it. A plan awaiting approval is not such a step: proceed with it. When the task cannot go on without something no reasonable reading supplies, state exactly what is missing and stop. Your final reply ends the run and stops every monitor you started in it. Deliver results as files or text: start no server for anyone to use after your reply (not even detached with nohup), and hand over no URL that needs one; when the request asks for one, say it is not provided.";
 
 /// A delegated child's whole reply lands in the caller's context as a tool
 /// result, so it reports to an agent, not to a person.
@@ -135,6 +145,33 @@ fn no_reply_section(config: &crate::config::Config) -> Option<String> {
 	}
 	matches!(config.output_mode(), OutputMode::NonInteractive | OutputMode::Jsonl)
 		.then(|| format!("\n<autonomy>\nNo one can reply before this run ends. {NO_REPLY_RULES}\n</autonomy>"))
+}
+
+/// What the model is told about money before any work starts: the limits it
+/// has to finish inside, or that there are none and cost is no reason to stop.
+/// It is part of the cached prompt; the `[meter]` lines that follow in the
+/// conversation (`note_session_meter`) carry numbers only.
+fn spending_section(config: &crate::config::Config) -> String {
+	let limits: Vec<String> = [
+		(config.max_session_spending_threshold, "for the session"),
+		(config.max_request_spending_threshold, "for one turn"),
+	]
+	.into_iter()
+	.filter(|(limit, _)| *limit > 0.0)
+	.map(|(limit, scope)| format!("${:.2} {}", limit, scope))
+	.collect();
+	let rule = if limits.is_empty() {
+		"No spending limit is set: work efficiently, and never stop or cut a task short because of cost.".to_string()
+	} else {
+		format!(
+			"Spending limits: {}. Plan the work to finish inside them: the run stops when one is reached.",
+			limits.join(", ")
+		)
+	};
+	format!(
+		"\n<spending>\n{} A `[meter]` line in the conversation reports cost, context size and working time as the cost grows.\n</spending>",
+		rule
+	)
 }
 
 /// Tells the model where its reply lands so it can pick a shape the reader can

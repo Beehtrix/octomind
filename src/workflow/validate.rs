@@ -178,7 +178,13 @@ fn validate_condition(context: &str, condition: &Condition) -> Result<()> {
 	if condition.contains.is_none() && condition.matches.is_none() {
 		bail!("{context} condition must set 'contains' or 'matches'");
 	}
+	if condition.contains.as_deref().is_some_and(str::is_empty) {
+		bail!("{context} condition.contains must not be empty; an empty pattern matches every output");
+	}
 	if let Some(pattern) = &condition.matches {
+		if pattern.is_empty() {
+			bail!("{context} condition.matches must not be empty; an empty pattern matches every output");
+		}
 		Regex::new(pattern).map_err(|e| anyhow::anyhow!("{context} condition.matches invalid regex: {e}"))?;
 	}
 	Ok(())
@@ -258,7 +264,12 @@ fn structural_check(step: &Step) -> Result<()> {
 				}
 				let template = &run[0];
 				validate_fields(template)?;
-				validate_expansion(template)?;
+				if template.count.is_some() {
+					bail!(
+						"dynamic parallel '{}': the template must not set count (one branch runs per match)",
+						name
+					);
+				}
 				if let Some(m) = min_success {
 					if *m == 0 {
 						bail!("dynamic parallel '{}': min_success must be >= 1", name);
@@ -349,6 +360,9 @@ fn structural_check(step: &Step) -> Result<()> {
 }
 
 fn validate_fields(s: &Sequential) -> Result<()> {
+	if s.role.trim().is_empty() {
+		bail!("step '{}': role must not be empty", s.name);
+	}
 	if let Some(model) = &s.model {
 		if model.trim().is_empty() {
 			bail!("step '{}': model must not be empty when specified", s.name);

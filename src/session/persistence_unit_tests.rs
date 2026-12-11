@@ -20,6 +20,7 @@
 //! `#[serial_test::serial]` because env vars are process-global.
 
 use super::*;
+use crate::directories::test_support::SharedDataDir;
 use serde_json::json;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -93,32 +94,6 @@ fn summary_json_line(info: &SessionInfo, timestamp: u64) -> String {
 
 fn msg_json_line(role: &str, content: &str) -> String {
 	serde_json::to_string(&plain_msg(role, content)).expect("serialize message")
-}
-
-/// Point `OCTOMIND_DATA_DIR` at a fresh tempdir for the duration of a test,
-/// restoring the previous value on drop. Tests using it must be
-/// `#[serial_test::serial]` because env vars are process-global.
-struct DataDirGuard {
-	previous: Option<std::ffi::OsString>,
-	_dir: tempfile::TempDir,
-}
-
-impl DataDirGuard {
-	fn new() -> Self {
-		let previous = std::env::var_os("OCTOMIND_DATA_DIR");
-		let dir = tempfile::tempdir().expect("failed to create tempdir");
-		std::env::set_var("OCTOMIND_DATA_DIR", dir.path());
-		Self { previous, _dir: dir }
-	}
-}
-
-impl Drop for DataDirGuard {
-	fn drop(&mut self) {
-		match self.previous.take() {
-			Some(v) => std::env::set_var("OCTOMIND_DATA_DIR", v),
-			None => std::env::remove_var("OCTOMIND_DATA_DIR"),
-		}
-	}
 }
 
 /// Append lines to `<sessions dir>/<name>.jsonl.zst` and return the path.
@@ -314,6 +289,21 @@ fn clean_interrupted_tool_calls_defaults_missing_tool_name_to_unknown() {
 	assert_eq!(messages[1].name.as_deref(), Some("unknown"));
 }
 
+#[test]
+fn clean_interrupted_tool_calls_ignores_a_tool_calls_value_that_is_not_a_list() {
+	// The scan needs a list of calls to look for ids in. A payload that is not a
+	// list cannot be scanned, so nothing is inserted and the message stays as it is.
+	let mut messages = vec![
+		assistant_with_tool_calls(json!({"id": "call_1"})),
+		plain_msg("user", "after"),
+	];
+
+	assert!(!clean_interrupted_tool_calls(&mut messages, "test"));
+	assert_eq!(messages.len(), 2);
+	assert_eq!(messages[0].tool_calls, Some(json!({"id": "call_1"})));
+	assert_eq!(messages[1].content, "after");
+}
+
 // ---- parse_log_lines ----
 
 #[test]
@@ -383,6 +373,117 @@ fn parse_log_lines_legacy_restoration_point_prefix_also_resets() {
 	assert!(parsed.restoration_point_found);
 	assert!(parsed.messages.is_empty());
 	assert_eq!(parsed.restoration_messages.len(), 1);
+}
+
+/// A message line that does not start with a brace reaches the last-resort
+/// branch: the JSON-object branch above needs the brace, and `legacy_metadata`
+/// only knows its own prefixes.
+fn indented_msg_line(role: &str, content: &str) -> String {
+	format!("  {{\"role\": \"{role}\", \"content\": \"{content}\", \"timestamp\": 1}}")
+}
+
+/// The prefixed legacy lines reach their own branch only when the line holds
+/// neither `"role":` nor `"content":` — the unprefixed-JSON branch above claims
+/// every line that does. A space before each colon keeps the payload valid JSON.
+fn prefixed_msg_line(prefix: &str, role: &str, content: &str) -> String {
+	format!("{prefix}{{\"role\" : \"{role}\", \"content\" : \"{content}\", \"timestamp\": 1}}")
+}
+
+fn roles_and_contents(messages: &[Message]) -> Vec<(&str, &str)> {
+	messages
+		.iter()
+		.map(|message| (message.role.as_str(), message.content.as_str()))
+		.collect()
+}
+
+#[test]
+fn parse_log_lines_indented_json_messages_land_on_both_sides_of_a_restoration_point() {
+	let before = parse(&[indented_msg_line("user", "before")]);
+	assert_eq!(roles_and_contents(&before.messages), vec![("user", "before")]);
+
+	let after = parse(&[
+		indented_msg_line("user", "before"),
+		json!({"type": "RESTORATION_POINT"}).to_string(),
+		indented_msg_line("assistant", "after"),
+	]);
+	assert!(after.restoration_point_found);
+	assert!(
+		after.messages.is_empty(),
+		"everything before the restoration point is dropped"
+	);
+	assert_eq!(
+		roles_and_contents(&after.restoration_messages),
+		vec![("assistant", "after")]
+	);
+}
+
+#[test]
+fn parse_log_lines_legacy_system_prefixed_lines_land_on_both_sides_of_a_restoration_point() {
+	let before = parse(&[prefixed_msg_line("SYSTEM: ", "system", "before")]);
+	assert_eq!(roles_and_contents(&before.messages), vec![("system", "before")]);
+
+	let after = parse(&[
+		prefixed_msg_line("SYSTEM: ", "system", "before"),
+		json!({"type": "RESTORATION_POINT"}).to_string(),
+		prefixed_msg_line("SYSTEM: ", "system", "after"),
+	]);
+	assert!(after.restoration_point_found);
+	assert!(
+		after.messages.is_empty(),
+		"everything before the restoration point is dropped"
+	);
+	assert_eq!(
+		roles_and_contents(&after.restoration_messages),
+		vec![("system", "after")]
+	);
+}
+
+#[test]
+fn parse_log_lines_legacy_user_prefixed_lines_land_on_both_sides_of_a_restoration_point() {
+	let before = parse(&[prefixed_msg_line("USER: ", "user", "before")]);
+	assert_eq!(roles_and_contents(&before.messages), vec![("user", "before")]);
+
+	let after = parse(&[
+		prefixed_msg_line("USER: ", "user", "before"),
+		json!({"type": "RESTORATION_POINT"}).to_string(),
+		prefixed_msg_line("USER: ", "user", "after"),
+	]);
+	assert!(after.restoration_point_found);
+	assert!(
+		after.messages.is_empty(),
+		"everything before the restoration point is dropped"
+	);
+	assert_eq!(roles_and_contents(&after.restoration_messages), vec![("user", "after")]);
+}
+
+#[test]
+fn parse_log_lines_legacy_assistant_prefixed_lines_land_on_both_sides_of_a_restoration_point() {
+	let before = parse(&[
+		prefixed_msg_line("ASSISTANT: ", "assistant", "before"),
+		"ASSISTANT: not json at all".to_string(),
+	]);
+	assert_eq!(
+		roles_and_contents(&before.messages),
+		vec![("assistant", "before")],
+		"a payload that is not a message is skipped, not fatal"
+	);
+
+	let after = parse(&[
+		prefixed_msg_line("ASSISTANT: ", "assistant", "before"),
+		json!({"type": "RESTORATION_POINT"}).to_string(),
+		prefixed_msg_line("ASSISTANT: ", "assistant", "after"),
+		"ASSISTANT: {\"role\" : \"assistant\"}".to_string(),
+	]);
+	assert!(after.restoration_point_found);
+	assert!(
+		after.messages.is_empty(),
+		"everything before the restoration point is dropped"
+	);
+	assert_eq!(
+		roles_and_contents(&after.restoration_messages),
+		vec![("assistant", "after")],
+		"a payload that is not a message is skipped, not fatal"
+	);
 }
 
 #[test]
@@ -622,7 +723,7 @@ fn parse_log_lines_skips_noise_and_unparseable_lines() {
 #[test]
 #[serial_test::serial]
 fn list_available_sessions_empty_directory_returns_empty() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let sessions = list_available_sessions().expect("list sessions");
 	assert!(sessions.is_empty());
 }
@@ -630,7 +731,7 @@ fn list_available_sessions_empty_directory_returns_empty() {
 #[test]
 #[serial_test::serial]
 fn list_available_sessions_collects_json_and_legacy_summaries_newest_first() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 
 	let mut newer = test_session_info("s-json");
 	newer.created_at = 2_000;
@@ -658,12 +759,47 @@ fn list_available_sessions_collects_json_and_legacy_summaries_newest_first() {
 	assert_eq!(sessions[1].1.created_at, 1_000);
 }
 
+#[test]
+#[serial_test::serial]
+fn list_available_sessions_skips_summaries_that_do_not_deserialize() {
+	let _guard = SharedDataDir::new();
+
+	// A JSON SUMMARY whose session_info is not a SessionInfo, and a legacy
+	// `SUMMARY: ` line whose payload is not JSON: neither may end the scan early
+	// nor list a half-built session — so each is followed by a readable summary
+	// in the same file, and that summary is what the session is listed with.
+	write_named_session(
+		"s-broken-json",
+		&[
+			json!({"type": "SUMMARY", "timestamp": 1, "session_info": {"name": 42}}).to_string(),
+			summary_json_line(&test_session_info("s-broken-json"), 2),
+		],
+	);
+	write_named_session(
+		"s-broken-legacy",
+		&[
+			"SUMMARY: not json".to_string(),
+			summary_json_line(&test_session_info("s-broken-legacy"), 2),
+		],
+	);
+
+	write_named_session("s-valid", &[summary_json_line(&test_session_info("s-valid"), 1)]);
+
+	let sessions = list_available_sessions().expect("list sessions");
+	let mut listed: Vec<&str> = sessions.iter().map(|(name, _)| name.as_str()).collect();
+	listed.sort_unstable();
+	assert_eq!(listed, ["s-broken-json", "s-broken-legacy", "s-valid"]);
+	for (name, info) in &sessions {
+		assert_eq!(&info.name, name, "listed with the summary after the broken line");
+	}
+}
+
 // ---- find_most_recent_session_for_project ----
 
 #[test]
 #[serial_test::serial]
 fn find_most_recent_session_empty_project_basename_returns_none() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	write_named_session(
 		"260101-120000-myproj-aaaa",
 		&[summary_json_line(&test_session_info("x"), 1)],
@@ -675,7 +811,7 @@ fn find_most_recent_session_empty_project_basename_returns_none() {
 #[test]
 #[serial_test::serial]
 fn find_most_recent_session_without_matches_returns_none() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	write_named_session(
 		"260101-120000-otherproj-aaaa",
 		&[summary_json_line(&test_session_info("x"), 1)],
@@ -687,7 +823,7 @@ fn find_most_recent_session_without_matches_returns_none() {
 #[test]
 #[serial_test::serial]
 fn find_most_recent_session_matches_dash_delimited_segment_only() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	write_named_session(
 		"260101-120000-myapp-aaaa",
 		&[summary_json_line(&test_session_info("x"), 1)],
@@ -712,7 +848,7 @@ fn find_most_recent_session_matches_dash_delimited_segment_only() {
 #[test]
 #[serial_test::serial]
 fn find_most_recent_session_returns_latest_modification_time() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let older = write_named_session(
 		"260101-120000-proj-old",
 		&[summary_json_line(&test_session_info("x"), 1)],
@@ -728,6 +864,48 @@ fn find_most_recent_session_returns_latest_modification_time() {
 	assert_eq!(
 		find_most_recent_session_for_project(Path::new("/work/proj")).expect("find"),
 		Some("260101-120001-proj-new".to_string())
+	);
+}
+
+#[test]
+#[serial_test::serial]
+fn resume_recent_uses_the_whole_project_name_across_generated_id_formats() {
+	let _guard = SharedDataDir::new();
+	let project = Path::new("/work/cointrapper");
+	let old = "261129-cointrapper-1257-0188";
+	let new = "261201-cointrapper-1845-session114";
+	let lines = [summary_json_line(&test_session_info("x"), 1)];
+	let old_path = write_named_session(old, &lines);
+	set_mtime(&old_path, 1_000);
+	set_mtime(&write_named_session(new, &lines), 2_000);
+	for unrelated in [
+		"261201-cointrapper-web-2355-session128",
+		"261201-cointrapper-web-2355-old-house",
+		"261129-125700-web-cointrapper-abcd1234",
+	] {
+		set_mtime(&write_named_session(unrelated, &lines), 3_000);
+	}
+	assert_eq!(
+		find_most_recent_session_for_project(project).unwrap().as_deref(),
+		Some(new)
+	);
+	// Resuming an older ID makes it most recent even within the same second.
+	std::fs::File::options()
+		.write(true)
+		.open(old_path)
+		.unwrap()
+		.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(2_000_500))
+		.unwrap();
+	assert_eq!(
+		find_most_recent_session_for_project(project).unwrap().as_deref(),
+		Some(old)
+	);
+	// Names that end in two words are found too.
+	let worded = "261202-cointrapper-0900-red-door";
+	set_mtime(&write_named_session(worded, &lines), 4_000);
+	assert_eq!(
+		find_most_recent_session_for_project(project).unwrap().as_deref(),
+		Some(worded)
 	);
 }
 
@@ -793,14 +971,14 @@ fn load_session_without_summary_recovers_stats_entries() {
 #[test]
 #[serial_test::serial]
 fn resume_role_missing_session_returns_none() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	assert_eq!(resume_role("no-such-session"), None);
 }
 
 #[test]
 #[serial_test::serial]
 fn resume_role_prefers_logged_role_command_over_summary() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	write_named_session(
 		"role-cmd",
 		&[
@@ -814,7 +992,7 @@ fn resume_role_prefers_logged_role_command_over_summary() {
 #[test]
 #[serial_test::serial]
 fn resume_role_falls_back_to_summary_role() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let mut info = test_session_info("role-sum");
 	info.role = "analyst".to_string();
 	write_named_session("role-sum", &[summary_json_line(&info, 1)]);
@@ -1090,4 +1268,27 @@ fn lines_are_read_across_frames_like_one_stream() {
 		.collect();
 	assert_eq!(lines, ["a", "b", "cd", "e"]);
 	assert_eq!(session_log_jsonl(&bytes).unwrap(), b"a\nb\ncd\ne\n");
+}
+
+// ---- append framing: a write that fails must not pass for an append ----
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_failed_append_reports_that_the_partial_frame_could_not_be_removed() {
+	// Only Linux ships /dev/full: a character device whose every write fails with
+	// ENOSPC and whose length cannot be cut back. It is the one way to reach the
+	// recovery path without a production seam or a full filesystem.
+	use std::os::unix::fs::FileTypeExt;
+	let metadata = std::fs::metadata("/dev/full").expect("a Linux system ships /dev/full");
+	assert!(
+		metadata.file_type().is_char_device(),
+		"/dev/full must be the character device whose writes fail"
+	);
+
+	let error = append_to_session_file(&PathBuf::from("/dev/full"), "{\"type\":\"COMMAND\"}")
+		.expect_err("a write that cannot complete must not be reported as appended");
+	assert!(
+		error.to_string().contains("partial frame could not be removed"),
+		"unexpected error: {error:#}"
+	);
 }

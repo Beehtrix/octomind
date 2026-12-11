@@ -45,7 +45,7 @@ mod fixtures;
 
 use crate::config::Config;
 use crate::mcp::{McpFunction, McpToolCall, McpToolResult, ScriptCall};
-use crate::websocket::{ServerMessage, ToolResultPayload, ToolUsePayload};
+use crate::protocol::{ServerMessage, ToolResultPayload, ToolUsePayload};
 use catalog::Catalog;
 use engine::{CallFuture, Host, Run};
 use parking_lot::Mutex;
@@ -79,7 +79,7 @@ const UNTYPED_VALUE: &str = "implicitly has an 'any' type";
 // The first paragraph says why one script should hold many calls. Without the
 // reason models wrote one call per script: 19 of 23 scripts in the Sonnet file
 // tasks of 2026-11-18, none with `Promise.all`.
-const DESCRIPTION: &str = "Run a script that calls the tools listed under \"Tools\" below. Every call of this tool is a round trip that sends the whole conversation again, so one script does everything you can already write: calls that do not depend on each other go together into one `await Promise.all([...])`, calls that do go one after another, and a change goes with the command that checks it. Write a second script only where you have to read a result before you can write the next call. Only what the script prints or returns comes back to you, so filter and summarize large results inside the script instead of returning them whole.\n\
+const DESCRIPTION: &str = "Call the listed tools directly in a script; they are already enabled. Every call of this tool is a round trip that sends the whole conversation again, so one script does everything you can already write: calls that do not depend on each other go together into one `await Promise.all([...])`, calls that do go one after another, and a change goes with the command that checks it. Write a second script only where you have to read a result before you can write the next call. Only what the script prints or returns comes back to you, so filter and summarize large results inside the script instead of returning them whole.\n\
 \n\
 - Language: TypeScript (plain JavaScript is valid TypeScript). Top-level `await` and `return` work.\n\
 - A tool is an async function that takes one object of arguments. Call it by the name written in the list and `await` it. It resolves to the tool's text output (use `JSON.parse` when that text is JSON), or to a value of the type the list shows after `->`. A tool that fails throws an `Error` carrying the tool's message.\n\
@@ -223,7 +223,7 @@ pub fn split(config: &Config, functions: Vec<(Option<String>, McpFunction)>) -> 
 			// It runs on the core server and only reads the catalog; a read-only
 			// session decides on its hint like on any other tool's.
 			let search = get_search_function();
-			crate::mcp::register_read_only_hints("core", std::slice::from_ref(&search));
+			crate::mcp::register_tool_hints("core", std::slice::from_ref(&search));
 			definitions.push(search);
 		}
 	}
@@ -653,6 +653,7 @@ pub async fn execute(
 			CallToolResult::success(content)
 		},
 		script_calls: made.into_iter().map(|(_, made)| made).collect(),
+		async_call: None,
 	}
 }
 

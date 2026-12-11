@@ -34,6 +34,7 @@ fn msg(role: &str, content: &str) -> Message {
 		thinking: None,
 		id: None,
 		script_calls: Vec::new(),
+		tool_result_status: None,
 	}
 }
 
@@ -53,6 +54,7 @@ fn assistant_with_tool_calls(content: &str, tool_calls: serde_json::Value) -> Me
 		thinking: None,
 		id: None,
 		script_calls: Vec::new(),
+		tool_result_status: None,
 	}
 }
 
@@ -72,6 +74,7 @@ fn tool_response(call_id: &str, name: &str, content: &str) -> Message {
 		thinking: None,
 		id: None,
 		script_calls: Vec::new(),
+		tool_result_status: None,
 	}
 }
 
@@ -773,6 +776,7 @@ fn snapshot_run(id: &str, status: crate::session::tap_runs::TapJobStatus) -> cra
 		live: crate::session::tap_runs::TapLiveState {
 			last_action: None,
 			usage: None,
+			model: None,
 		},
 	}
 }
@@ -949,4 +953,153 @@ fn a_log_that_is_not_zstd_fails_the_load() {
 	std::fs::write(file.path(), b"definitely not zstd").expect("write garbage");
 
 	assert!(load_session_with_runtime_state(&file.path().to_path_buf()).is_err());
+}
+
+// ---- legacy formats and withdrawn messages ----
+
+#[test]
+fn legacy_metadata_reads_only_its_own_prefixes() {
+	let summary = "{\"name\":\"x\"}";
+	let summary_line = format!("SUMMARY: {summary}");
+	assert!(matches!(legacy_metadata(&summary_line), Some(LegacyMetadata::Summary(body)) if body == summary));
+	assert!(matches!(legacy_metadata("INFO: {}"), Some(LegacyMetadata::Info("{}"))));
+	assert!(matches!(
+		legacy_metadata("RESTORATION_POINT: {}"),
+		Some(LegacyMetadata::RestorationPoint)
+	));
+	for prefix in [
+		"API_REQUEST",
+		"API_RESPONSE",
+		"TOOL_CALL",
+		"TOOL_RESULT",
+		"CACHE",
+		"ERROR",
+		"EXCHANGE",
+	] {
+		assert!(
+			matches!(
+				legacy_metadata(&format!("{prefix}: x")),
+				Some(LegacyMetadata::Diagnostic)
+			),
+			"{prefix} is a diagnostic entry"
+		);
+	}
+	assert!(
+		legacy_metadata("SUMMARY:{}").is_none(),
+		"the prefix needs the space separator"
+	);
+	assert!(legacy_metadata("USER: {}").is_none(), "message lines are not metadata");
+	assert!(legacy_metadata("{\"type\":\"SUMMARY\"}").is_none());
+}
+
+#[test]
+fn a_tool_call_marker_after_a_restoration_point_rebuilds_the_assistant_turn() {
+	let restore = restoration_point_line("redo it", "starting over", 1_700_000_050);
+	let marker = tool_call_marker_line("read", "call-1", json!({"path": "src/lib.rs"}));
+	let tool = serde_json::to_string(&tool_response("call-1", "read", "file body")).unwrap();
+
+	let loaded = load_with_lines(&[restore, marker, tool]);
+
+	assert_eq!(loaded.session.messages.len(), 2);
+	let call = &loaded.session.messages[0];
+	assert_eq!(call.role, "assistant");
+	let calls = call.tool_calls.as_ref().expect("tool calls restored");
+	assert_eq!(calls[0]["id"], "call-1");
+	assert_eq!(calls[0]["function"]["name"], "read");
+	assert_eq!(loaded.session.messages[1].role, "tool");
+	assert_eq!(loaded.session.messages[1].tool_call_id.as_deref(), Some("call-1"));
+}
+
+#[test]
+fn messages_past_a_truncation_point_are_recorded_as_withdrawn() {
+	let kept = msg("user", "kept instruction");
+	let kept_line = serde_json::to_string(&kept).unwrap();
+	let dropped = msg("assistant", "dropped answer");
+	let dropped_line = serde_json::to_string(&dropped).unwrap();
+	let truncation = truncation_point_line(1, 1_700_000_100);
+	let header = summary_line("withdrawal", 1_700_000_000);
+	let file = write_session(&[&header, &kept_line, &dropped_line, &truncation]);
+
+	let end = std::fs::metadata(file.path()).expect("metadata").len();
+	let withdrawn = withdrawn_messages(file.path(), end).expect("scan");
+
+	assert!(withdrawn.contains_archived(&dropped));
+	assert!(!withdrawn.contains_archived(&kept));
+
+	// The dropped frame's own position is withdrawn...
+	let mut log = SessionLog::open(file.path()).expect("open");
+	let mut dropped_position = None;
+	while let Some(line) = log.next().transpose().expect("read") {
+		if line == dropped_line {
+			dropped_position = Some((log.frame_bounds().0, log.frame_line()));
+		}
+	}
+	let (frame, line) = dropped_position.expect("dropped line found");
+	assert!(withdrawn.contains_position(frame, line, 0));
+
+	// ...and a message carrying the dropped one's fingerprint is withdrawn
+	// wherever it sits, while the kept one is not.
+	assert!(withdrawn.contains_position(0, 1, withdrawal_fingerprint(&dropped)));
+	assert!(!withdrawn.contains_position(0, 1, withdrawal_fingerprint(&kept)));
+}
+
+// ---- a log without a SUMMARY: default metadata plus STATS recovery ----
+
+#[test]
+fn a_log_without_a_summary_recovers_its_counters_from_stats_entries() {
+	let stats = json!({
+		"type": "STATS",
+		"timestamp": 1_700_000_100u64,
+		"supervisor_accounting": {
+			"background_wall_time_ms": 0,
+			"turn_time": {
+				"completed": 2,
+				"total_time_ms": 0,
+				"main_api_time_ms": 0,
+				"blocking_supervisor_time_ms": 0
+			},
+			"background_runs": [],
+			"kinds": {},
+			"seams": {},
+			"blocking_wall_time_ms": 4_321
+		},
+		"total_cost": 1.5,
+		"input_tokens": 11,
+		"output_tokens": 22,
+		"cache_read_tokens": 33,
+		"cache_write_tokens": 44,
+		"reasoning_tokens": 55,
+		"tool_calls": 6,
+		"total_api_time_ms": 77,
+		"total_tool_time_ms": 88,
+		"total_layer_time_ms": 99
+	})
+	.to_string();
+
+	let message = serde_json::to_string(&msg("user", "hello")).expect("serialize message");
+	let file = write_session(&[&message, &stats]);
+	let path = file.path().to_path_buf();
+
+	let session = load_session(&path).expect("load session");
+
+	let stem = path.file_stem().and_then(|stem| stem.to_str()).expect("file stem");
+	let expected_name = stem
+		.strip_suffix(".jsonl")
+		.expect("a .jsonl.zst log keeps .jsonl in its stem");
+	assert_eq!(session.info.name, expected_name);
+	assert_eq!(session.info.model, "openrouter:anthropic/claude-sonnet-4");
+	assert_eq!(session.info.total_cost, 1.5);
+	assert_eq!(session.info.input_tokens, 11);
+	assert_eq!(session.info.output_tokens, 22);
+	assert_eq!(session.info.cache_read_tokens, 33);
+	assert_eq!(session.info.cache_write_tokens, 44);
+	assert_eq!(session.info.reasoning_tokens, 55);
+	assert_eq!(session.info.tool_calls, 6);
+	assert_eq!(session.info.total_api_time_ms, 77);
+	assert_eq!(session.info.total_tool_time_ms, 88);
+	assert_eq!(session.info.total_layer_time_ms, 99);
+	assert_eq!(session.info.supervisor_accounting.blocking_wall_time_ms, 4_321);
+	assert_eq!(session.info.supervisor_accounting.turn_time.completed, 2);
+	assert_eq!(session.messages.len(), 1);
+	assert_eq!(session.messages[0].content, "hello");
 }

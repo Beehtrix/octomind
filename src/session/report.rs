@@ -16,7 +16,7 @@
 
 use crate::log_debug;
 use crate::session::chat::formatting::format_duration;
-use crate::session::chat::markdown::MarkdownRenderer;
+use crate::session::chat::markdown::render_markdown;
 use crate::session::timing::{self, SessionTurns, Turn};
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -41,13 +41,15 @@ pub struct SessionReport {
 }
 
 /// Project of a generated session name `YYMMDD-<project>-HHMM-<id>` (see
-/// `generate_session_name`); a custom `--name` is its own project.
+/// `generate_session_name`); a custom `--name` is its own project. The id is two words
+/// (`red-door`), or one dash-free part in older names.
 pub fn project_of(name: &str) -> &str {
 	let digits = |part: &str, len: usize| part.len() == len && part.bytes().all(|b| b.is_ascii_digit());
-	let parts = name
-		.split_once('-')
-		.and_then(|(date, rest)| rest.rsplit_once('-').map(|(rest, _id)| (date, rest)))
-		.and_then(|(date, rest)| rest.rsplit_once('-').map(|(project, time)| (date, project, time)));
+	let parts = name.split_once('-').and_then(|(date, rest)| {
+		let body =
+			octolib::utils::scoped_id::strip_name(rest).or_else(|| rest.rsplit_once('-').map(|(body, _id)| body))?;
+		body.rsplit_once('-').map(|(project, time)| (date, project, time))
+	});
 	match parts {
 		Some((date, project, time)) if digits(date, 6) && digits(time, 4) && !project.is_empty() => project,
 		_ => name,
@@ -501,22 +503,14 @@ impl SessionReport {
 		// Generate the full markdown report
 		let markdown_report = self.to_markdown_string();
 
-		// Render using markdown renderer if enabled
-		if config.enable_markdown_rendering {
-			let theme = config.markdown_theme.parse().unwrap_or_default();
-			let renderer = MarkdownRenderer::with_theme(theme);
-			match renderer.render_and_print(&markdown_report) {
-				Ok(_) => {
-					// Successfully rendered as markdown
-				}
-				Err(_) => {
-					// Fallback to plain text if markdown rendering fails
-					self.display_plain(&markdown_report);
-				}
-			}
+		let rendered = if config.enable_markdown_rendering {
+			render_markdown(&markdown_report, &config.markdown_theme)
 		} else {
-			// Use plain text rendering
-			self.display_plain(&markdown_report);
+			None
+		};
+		match rendered {
+			Some(text) => print!("{}", text),
+			None => self.display_plain(&markdown_report),
 		}
 	}
 
