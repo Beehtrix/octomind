@@ -31,6 +31,9 @@ use crate::session::output::{OutputMode, OutputSink};
 /// `TurnEnd::stopped` after octomind ended the turn on repeated tool rounds.
 const LOOP_STOP: &str = "loop";
 
+/// Activity row text while plugins judge a finished turn.
+const PLUGIN_CHECK_PHASE: &str = "Checking the turn …";
+
 /// `turn.end`: tell the plugins the agent stopped with no tool call left and
 /// apply their answer. Returns true when a plugin kept the turn going: its text
 /// is written as the next input and the caller runs the request again.
@@ -70,7 +73,7 @@ async fn end_turn_with_plugins(chat_session: &mut ChatSession, config: &Config) 
 		requests: info.total_api_calls.saturating_sub(info.api_calls_at_turn_start) as u64,
 		stopped: (max_identical_rounds > 0 && chat_session.repeat_guard.identical_rounds() >= max_identical_rounds)
 			.then(|| LOOP_STOP.to_string()),
-		background: crate::session::shell_jobs::take_completed_for_session(&session_id)
+		background: crate::session::background_jobs::take_completed_for_session(&session_id)
 			.into_iter()
 			.map(|job| BackgroundOutput {
 				call_id: job.call_id.unwrap_or_default(),
@@ -79,7 +82,12 @@ async fn end_turn_with_plugins(chat_session: &mut ChatSession, config: &Config) 
 			})
 			.collect(),
 	};
+	// A plugin can take a while to judge the turn (the supervisor reviews the
+	// work); keep the activity row up so the session does not look stalled.
+	let animation = crate::session::chat::get_animation_manager();
+	animation.set_phase(PLUGIN_CHECK_PHASE).await;
 	let outcome = crate::plugins::turn_end(&parts.context(&chat_session.session.messages, None), payload).await;
+	animation.stop_current().await;
 	crate::plugins::apply::apply(chat_session, outcome.effects).await?;
 	// A note at the end of a turn must be written now: an inbox item at a turn
 	// boundary would start a new turn.
@@ -184,7 +192,6 @@ async fn run_request_round<S: OutputSink>(
 	}
 
 	// Update animation state with current cost/context values
-	// Animation was already started early in main_loop to cover pre-processing
 	use crate::session::chat::get_animation_manager;
 	let animation_manager = get_animation_manager();
 	let anim_state = animation_manager.get_state();
@@ -194,7 +201,11 @@ async fn run_request_round<S: OutputSink>(
 
 	// CRITICAL: Connect session cancellation to animation for INSTANT Ctrl+C response
 	animation_manager.set_cancel_receiver(operation_rx.clone());
+	// A plugin continuation and a Ctrl+G follow-up retry arrive here after the row
+	// was torn down; a turn's first request finds it already running.
+	animation_manager.start_animation(&mode).await;
 
+	chat_session.note_session_meter(config)?;
 	chat_session.send_request_before(config, phase).await?;
 
 	// Context blocks and notes plugins set for this request land here, before
@@ -211,6 +222,9 @@ async fn run_request_round<S: OutputSink>(
 	)?;
 
 	crate::session::chat::conversation_compression::ensure_context_within_ceiling(chat_session, config).await?;
+	// A compaction that just ran may have folded the standing block away, and the request about to be sent must still
+	// carry it. Idempotent: it appends nothing while the copy is still there.
+	crate::session::recite::inject_standing_blocks(chat_session, config)?;
 
 	// Advance Anthropic-style content cache markers after persistent pre-call
 	// injections (plugin context and notes, inbox hints, steers, etc.). This
@@ -271,6 +285,7 @@ async fn run_request_round<S: OutputSink>(
 			// track_exchange_cost() just updated total_cost; push it now so the
 			// animation (and next turn's start) shows the correct post-call value.
 			anim_state.update_cost(chat_session.session.info.total_cost);
+			crate::utils::terminal_output::set_usage(&chat_session.session.info, config);
 
 			// Display rate limit information if available
 			display_rate_limit_info(&response.exchange);

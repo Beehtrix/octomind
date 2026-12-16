@@ -7,7 +7,7 @@
 #   • Validate config: octomind config --validate
 
 # Configuration version (DO NOT MODIFY - used for automatic upgrades)
-version = 36
+version = 38
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # SYSTEM-WIDE SETTINGS
@@ -39,7 +39,8 @@ sandbox = false
 # file paths, arguments or environment values — see the "telemetry" section of
 # the docs for the exact field list.
 # Also switchable per-run with OCTOMIND_TELEMETRY=0, and DO_NOT_TRACK=1 is
-# honoured before either.
+# honoured before either. OCTOMIND_TELEMETRY=log prints what would be sent
+# and sends nothing.
 telemetry = true
 
 # Git trailer the agent appends to commits it writes on its own. The user's
@@ -407,6 +408,20 @@ allowed_tools = []
 # false sends every tool to the model as a tool definition, with no `code` tool.
 code_mode = true
 
+# Async tool calls. A call still running after this many seconds stops holding
+# the turn: the model gets a running result at once and the call keeps going in
+# the background. Claude is then offered Anthropic's `wait` tool and receives the
+# result as the call's late result; a model without that support is told about
+# the running job and gets its result as the next user message. Applies to the
+# calls the model makes itself; a script awaits the calls it makes.
+# 0 = off: a call holds the turn until it returns, and a server task that a
+# session's call returns runs as a background job, as before.
+async_yield_seconds = 0
+
+# The longest one `wait` call holds for a running call's result, in seconds
+# (1 to 86400). Only read when `async_yield_seconds` is not 0.
+async_max_wait_seconds = 600
+
 # Per-operation timeout. For tool calls this is an idle deadline: each MCP
 # progress notification resets it. Set a larger explicit value only for a
 # server that cannot report progress or return a task for long-running work.
@@ -645,7 +660,7 @@ knowledge_retention = 25
 # they do not all fit. 0 disables analysis-finding retention.
 analysis_findings_max_tokens = 6000
 
-# Single compression trigger in absolute tokens (0 = compression disabled).
+# Baseline compression trigger in absolute tokens (0 = compression disabled).
 # Compression becomes eligible once the full context exceeds this. How deep each
 # compression goes is NOT configured: it is computed per cycle from the measured
 # session growth rate and the context ceiling (the lower of
@@ -656,6 +671,10 @@ threshold = 120000
 # Idle compaction (on by default): when you send a message after the provider's
 # prompt cache has expired, compact first if the cost math says it saves money.
 idle = true
+
+# After a plugin advances an existing plan to its next task, check once whether
+# compacting early would pay. Never creates a plan or forces a fold.
+plan = true
 
 # Evidence-grounded causal compaction (PACT): runtime-owned task/constraint
 # pins, causal tool packets, an exact active frontier, attributed folds, and a

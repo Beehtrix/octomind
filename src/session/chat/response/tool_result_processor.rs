@@ -117,6 +117,9 @@ pub async fn process_tool_results(
 		crate::session::recite::RecitalRefresh::OnChangeOnly,
 	)?;
 	crate::session::chat::conversation_compression::ensure_context_within_ceiling(chat_session, config).await?;
+	// A compaction that just ran may have folded the standing block away, and the request about to be sent must still
+	// carry it. Idempotent: it appends nothing while the copy is still there.
+	crate::session::recite::inject_standing_blocks(chat_session, config)?;
 
 	// CRITICAL FIX: Check cache threshold AFTER all tool results are processed
 	// This ensures cache markers are set at the correct boundary - after all parallel
@@ -206,6 +209,10 @@ pub async fn process_tool_results(
 		return Ok(None);
 	}
 
+	// Past the spending and cancel checks the follow-up is certain; a meter line added before them would be left
+	// in the conversation with no request after it.
+	chat_session.note_session_meter(config)?;
+
 	// Inject accumulated tool-misuse hints as a user message so the AI sees guidance
 	// without polluting individual tool result strings. Hints are deduplicated across
 	// all parallel tool calls in this round and cleared after injection.
@@ -237,7 +244,7 @@ pub async fn process_tool_results(
 		if crate::logging::tracing_setup::is_structured_output_mode()
 			|| config.output_mode().should_suppress_cli_output()
 		{
-			let injected = crate::websocket::ServerMessage::Injected(crate::websocket::protocol::InjectedPayload {
+			let injected = crate::protocol::ServerMessage::Injected(crate::protocol::InjectedPayload {
 				source_kind: msg.source.display_kind().to_string(),
 				source_label: msg.source.display_label(),
 				content: msg.content.clone(),
@@ -251,6 +258,13 @@ pub async fn process_tool_results(
 	chat_session
 		.add_mid_turn_inbox(delivered, config, operation_cancelled.clone())
 		.await?;
+
+	// Messages the user typed in the terminal while this turn ran reach the model
+	// here, after this round's tool results, so it reads them before it plans
+	// the next step instead of after the whole turn.
+	for typed in crate::utils::terminal_output::take_typed_messages() {
+		chat_session.add_mid_turn_user_message(typed)?;
+	}
 
 	// Make follow-up API call; summaries are projected only for the request.
 	let full_summaries = chat_session.prepare_request_messages();
@@ -360,6 +374,7 @@ pub fn add_tool_results(
 			&tool_content,
 			config.mcp_response_tokens_threshold,
 			&tool_result.tool_name,
+			&tool_result.script_calls,
 		);
 		// Truncation marker is rendered inline on each tool's close line in
 		// `display_tool_success` (e.g. `╰ ✓ view 55ms · 6.9K tokens · truncated
@@ -382,6 +397,9 @@ pub fn add_tool_results(
 			config,
 			tool_result.extract_images(),
 			crate::mcp::code::kept_calls(&tool_result.script_calls, &tool_content),
+			// The result of a call that outlived its round says whether it found the
+			// call running or ended it.
+			tool_result.async_call.as_ref().map(|call| call.status),
 		)?;
 	}
 	Ok(())
@@ -439,7 +457,7 @@ pub fn check_should_continue(
 fn handle_follow_up_cost_tracking(
 	chat_session: &mut ChatSession,
 	exchange: &crate::session::ProviderExchange,
-	_config: &Config,
+	config: &Config,
 ) {
 	if exchange.usage.is_none() {
 		chat_session.session.info.main_cost = None;
@@ -521,6 +539,9 @@ fn handle_follow_up_cost_tracking(
 			exchange.provider
 		);
 	}
+	// A turn with tools makes most of its calls here; without this the spend
+	// list (Ctrl+S) keeps the numbers of the turn's first call.
+	crate::utils::terminal_output::set_usage(&chat_session.session.info, config);
 }
 
 // Helper function to display rate limit information from provider response

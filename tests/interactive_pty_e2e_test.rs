@@ -15,11 +15,11 @@
 //! Interactive-mode end-to-end: run the real binary inside a pseudo-terminal
 //! (tests/fixtures/pty_driver.py), type a prompt, read the streamed answer,
 //! and leave via /exit. This is the only way the interactive main loop,
-//! reedline input layer, and terminal rendering ever execute under test.
+//! input box, and terminal rendering ever execute under test.
 //!
 //! Unix only: the driver needs Python's `pty` module, which does not exist on
-//! Windows.
-#![cfg(unix)]
+//! Windows. It also needs the `tui` feature: other builds have no interactive session.
+#![cfg(all(unix, feature = "tui"))]
 
 #[path = "fixtures/template_with_assistant_role.rs"]
 mod template_with_assistant_role;
@@ -227,6 +227,33 @@ async fn test_interactive_help_command() {
 	);
 }
 
+/// The suggestions are painted before Enter; without a granted tool, Enter cannot run a local shell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_shell_live_preview_before_enter() {
+	let home = tempfile::tempdir().expect("temp home");
+	write_sandbox_config(home.path());
+	let output = tokio::process::Command::new("python3")
+		.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pty_driver.py"))
+		.args([
+			"--draft",
+			"!",
+			"Shell · Tab: complete · pwd",
+			"no shell tool is enabled",
+			"pwd",
+			"--",
+		])
+		.arg(env!("CARGO_BIN_EXE_octomind"))
+		.arg("run")
+		.env("HOME", home.path())
+		.env("OCTOMIND_DATA_DIR", home.path().join(".local/share/octomind"))
+		.env("DO_NOT_TRACK", "1")
+		.current_dir(home.path())
+		.output()
+		.await
+		.expect("run pty driver");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
 /// Multi-turn interactive dialogue: a model round, then /info and /model
 /// rendered inside the live loop — the paths a real terminal session hits
 /// between turns.
@@ -378,5 +405,83 @@ async fn test_interactive_retry_after_provider_failure() {
 	assert!(
 		output.status.success() && stdout.contains("PTY_OK"),
 		"retry-after-failure session failed.\nstdout:\n{stdout}\ntranscript:\n{stderr}"
+	);
+}
+
+async fn interrupt_preprocessing(home: &std::path::Path) {
+	let output = tokio::process::Command::new("python3")
+		.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pty_driver.py"))
+		.args([
+			"--interrupt",
+			"cancel this request",
+			"started",
+			"/loglevel",
+			"/help",
+			"--",
+		])
+		.arg(env!("CARGO_BIN_EXE_octomind"))
+		.arg("run")
+		.env("HOME", home)
+		.env("OCTOMIND_DATA_DIR", home.join(".local/share/octomind"))
+		.env("DO_NOT_TRACK", "1")
+		.current_dir(home)
+		.output()
+		.await
+		.expect("run pty driver");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[tokio::test]
+async fn ctrl_c_interrupts_a_pipe_without_plugins() {
+	use std::os::unix::fs::PermissionsExt;
+	let home = tempfile::tempdir().unwrap();
+	write_sandbox_config(home.path());
+	let agents = home.path().join(".agents");
+	std::fs::create_dir(&agents).unwrap();
+	let script = home.path().join("slow-pipe");
+	std::fs::write(&script, "#!/bin/sh\n: > started\nexec sleep 60\n").unwrap();
+	std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o700)).unwrap();
+	std::fs::write(
+		agents.join("guardrails.toml"),
+		"[[pipe]]\nname = 'slow'\ncommand = 'slow-pipe'\n",
+	)
+	.unwrap();
+	interrupt_preprocessing(home.path()).await;
+}
+
+#[tokio::test]
+async fn ctrl_c_interrupts_a_pending_plugin_prompt() {
+	let home = tempfile::tempdir().unwrap();
+	write_sandbox_config(home.path());
+	let script = home.path().join("plugin.py");
+	std::fs::write(
+		&script,
+		r#"
+import json, sys
+from pathlib import Path
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["method"] == "initialize":
+        result = {"protocol": 1, "plugin": {"name":"slow","version":"1"}, "subscribe":["prompt.submit"]}
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}), flush=True)
+    elif msg["method"] == "prompt.submit":
+        Path("started").touch()  # deliberately leave the request unanswered
+    elif msg["method"] == "cancel":
+        Path("cancelled").touch()
+"#,
+	)
+	.unwrap();
+	std::fs::write(
+		home.path().join(".local/share/octomind/config/plugin.toml"),
+		format!(
+			"[[plugins]]\nname = 'slow'\ntype = 'stdio'\ncommand = 'python3'\nargs = [{:?}]\n",
+			script.to_str().unwrap()
+		),
+	)
+	.unwrap();
+	interrupt_preprocessing(home.path()).await;
+	assert!(
+		home.path().join("cancelled").exists(),
+		"the plugin should receive cancellation"
 	);
 }

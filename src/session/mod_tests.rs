@@ -126,6 +126,7 @@ fn create_test_message(
 		thinking: None,
 		id: None,
 		script_calls: Vec::new(),
+		tool_result_status: None,
 	}
 }
 #[test]
@@ -190,6 +191,7 @@ fn ensure_system_managed_wraps_unmarked_content_only() {
 		"<system-note>\nalready wrapped\n</system-note>",
 		"<background_job resource=\"job-1\" state=\"status_check\">still running</background_job>",
 		"<background_job task=\"job-1\">Tests: 12 passed</background_job>",
+		"<standing_block name=\"besydr:protocol\">\nWork in small steps.\n</standing_block>",
 	] {
 		assert_eq!(ensure_system_managed(marked), marked);
 		assert!(is_system_managed_user_content(marked));
@@ -836,6 +838,7 @@ fn agent_run(id: &str, status: tap_runs::TapJobStatus, cost: Option<f64>) -> tap
 				cache_read_tokens: 1,
 				cost,
 			}),
+			model: None,
 		},
 	}
 }

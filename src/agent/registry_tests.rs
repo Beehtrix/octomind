@@ -18,32 +18,8 @@
 //! parsing) and `resolver_tests.rs` (role-name injection).
 
 use super::*;
+use crate::directories::test_support::SharedDataDir;
 use serial_test::serial;
-
-/// Point `OCTOMIND_DATA_DIR` at a fresh tempdir. Tests using it must be
-/// `#[serial]` (env is process-global).
-struct DataDirGuard {
-	previous: Option<std::ffi::OsString>,
-	_dir: tempfile::TempDir,
-}
-
-impl DataDirGuard {
-	fn new() -> Self {
-		let previous = std::env::var_os("OCTOMIND_DATA_DIR");
-		let dir = tempfile::tempdir().expect("failed to create tempdir");
-		std::env::set_var("OCTOMIND_DATA_DIR", dir.path());
-		Self { previous, _dir: dir }
-	}
-}
-
-impl Drop for DataDirGuard {
-	fn drop(&mut self) {
-		match self.previous.take() {
-			Some(v) => std::env::set_var("OCTOMIND_DATA_DIR", v),
-			None => std::env::remove_var("OCTOMIND_DATA_DIR"),
-		}
-	}
-}
 
 /// The default tap's on-disk directory inside the current data dir.
 /// Pre-created so `load_taps()`'s `ensure_default_tap()` takes the
@@ -118,6 +94,8 @@ fn parse_tag_rejects_names_with_other_characters_and_more_than_one_colon() {
 		"1dev",
 		"dev:1x",
 		"dev:Rust",
+		"developer@",
+		"developer:rust@",
 	] {
 		assert!(parse_tag(bad).is_err(), "should reject {bad:?}");
 	}
@@ -162,7 +140,7 @@ fn built_in_cache_path(name: &str) -> PathBuf {
 #[test]
 #[serial]
 fn cache_path_lives_under_agents_dir_and_creates_it() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let path = cache_path("helper", "acme/tap@feature/x").expect("cache path");
 	let data = crate::directories::get_octomind_data_dir().expect("data dir");
 	assert_eq!(path, data.join("agents").join("helper.acme_tap_feature_x.toml"));
@@ -170,32 +148,6 @@ fn cache_path_lives_under_agents_dir_and_creates_it() {
 
 	let variant = cache_path("helper:rust", "acme/tap").expect("cache path of a variant");
 	assert_eq!(variant, data.join("agents").join("helper_rust.acme_tap.toml"));
-}
-
-/// The cache write must be atomic: a reader that opens the destination mid-write must never see truncated content.
-/// `write_cache_atomic` writes to a temp file in the same directory and renames it over the destination, so the
-/// destination is only ever the complete old or complete new content.
-#[test]
-#[serial]
-fn write_cache_atomic_replaces_content_and_leaves_no_temp_files() {
-	let _guard = DataDirGuard::new();
-	let dir = tempfile::tempdir().expect("tempdir");
-	let dest = dir.path().join("cache.toml");
-	fs::write(&dest, "OLD").expect("seed destination");
-
-	write_cache_atomic(&dest, "NEW-CONTENT").expect("atomic write");
-
-	assert_eq!(fs::read_to_string(&dest).expect("read destination"), "NEW-CONTENT");
-	let leftovers: Vec<_> = fs::read_dir(dir.path())
-		.expect("read dir")
-		.map(|e| e.unwrap().path())
-		.collect();
-	assert_eq!(
-		leftovers.len(),
-		1,
-		"only the destination remains — no temp file left behind"
-	);
-	assert_eq!(leftovers[0], dest);
 }
 
 // ---------------------------------------------------------------------------
@@ -206,7 +158,7 @@ fn write_cache_atomic_replaces_content_and_leaves_no_temp_files() {
 #[serial]
 async fn fetch_manifest_reads_from_tap_and_populates_cache() {
 	let _env = crate::session::chat::test_support::ENV_LOCK.lock().await;
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let tap = default_tap_dir();
 	let manifest = "# Title: Helper\n# Description: Helps.\n\n[[roles]]\nname = \"devtool:helper\"\n";
 	write_file(&tap.join("agents").join("helper").join("default.toml"), manifest);
@@ -225,7 +177,7 @@ async fn fetch_manifest_reads_from_tap_and_populates_cache() {
 #[serial]
 async fn fetch_manifest_serves_fresh_cache_without_tap_hit() {
 	let _env = crate::session::chat::test_support::ENV_LOCK.lock().await;
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	default_tap_dir(); // exists but provides nothing
 
 	let cache = built_in_cache_path("helper");
@@ -241,7 +193,7 @@ async fn fetch_manifest_serves_fresh_cache_without_tap_hit() {
 #[serial]
 async fn a_manifest_cached_under_another_ref_or_tap_is_not_served() {
 	let _env = crate::session::chat::test_support::ENV_LOCK.lock().await;
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let tap = default_tap_dir();
 	let manifest = "# Title: Helper\n# Description: Helps.\n";
 	write_file(&tap.join("agents").join("helper").join("default.toml"), manifest);
@@ -265,7 +217,7 @@ async fn a_manifest_cached_under_another_ref_or_tap_is_not_served() {
 #[serial]
 async fn fetch_manifest_errors_when_no_tap_provides_it() {
 	let _env = crate::session::chat::test_support::ENV_LOCK.lock().await;
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	default_tap_dir(); // empty tap set, no cache
 
 	let err = fetch_manifest("missing", &RegistryConfig::default())
@@ -278,7 +230,7 @@ async fn fetch_manifest_errors_when_no_tap_provides_it() {
 #[serial]
 async fn fetch_manifest_of_a_flat_manifest_file_names_the_tap_the_file_and_the_new_path() {
 	let _env = crate::session::chat::test_support::ENV_LOCK.lock().await;
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let tap = default_tap_dir();
 	write_file(&tap.join("agents").join("old.toml"), "# Title: Old\n# Description: o\n");
 
@@ -310,7 +262,7 @@ async fn fetch_manifest_of_a_flat_manifest_file_names_the_tap_the_file_and_the_n
 #[serial]
 async fn fetch_manifest_rejects_invalid_tag_before_any_io() {
 	let _env = crate::session::chat::test_support::ENV_LOCK.lock().await;
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let err = fetch_manifest("developer:general:x", &RegistryConfig::default())
 		.await
 		.expect_err("must fail");
@@ -324,7 +276,7 @@ async fn fetch_manifest_rejects_invalid_tag_before_any_io() {
 #[test]
 #[serial]
 fn list_all_tap_agents_enumerates_sorted_and_skips_non_toml() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let tap = default_tap_dir();
 	write_file(
 		&tap.join("agents").join("zeta").join("default.toml"),
@@ -358,7 +310,7 @@ fn list_all_tap_agents_enumerates_sorted_and_skips_non_toml() {
 #[test]
 #[serial]
 fn list_all_tap_agents_lists_a_namespace_as_its_base_and_its_variants() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let tap = default_tap_dir();
 	let header = |title: &str| format!("# Title: {title}\n# Description: d\n");
 	write_file(&tap.join("agents/dev/default.toml"), &header("Dev"));
@@ -377,7 +329,7 @@ fn list_all_tap_agents_lists_a_namespace_as_its_base_and_its_variants() {
 #[serial]
 async fn fetch_manifest_reads_a_variant_and_caches_it_apart_from_its_base() {
 	let _env = crate::session::chat::test_support::ENV_LOCK.lock().await;
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let tap = default_tap_dir();
 	write_file(
 		&tap.join("agents/dev/default.toml"),
@@ -407,7 +359,7 @@ async fn fetch_manifest_reads_a_variant_and_caches_it_apart_from_its_base() {
 #[serial]
 async fn fetch_manifest_of_an_unknown_variant_names_the_namespace_and_its_agents() {
 	let _env = crate::session::chat::test_support::ENV_LOCK.lock().await;
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let tap = default_tap_dir();
 	write_file(
 		&tap.join("agents/dev/default.toml"),
@@ -429,7 +381,7 @@ async fn fetch_manifest_of_an_unknown_variant_names_the_namespace_and_its_agents
 #[test]
 #[serial]
 fn list_all_tap_agents_fails_on_manifest_missing_headers() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let tap = default_tap_dir();
 	write_file(&tap.join("agents").join("bad").join("default.toml"), "# no headers\n");
 	assert!(list_all_tap_agents().is_err());
@@ -438,7 +390,7 @@ fn list_all_tap_agents_fails_on_manifest_missing_headers() {
 #[test]
 #[serial]
 fn list_all_tap_workflows_reads_descriptions_and_skips_invalid() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let tap = default_tap_dir();
 	write_file(
 		&tap.join("workflows").join("deploy.toml"),
@@ -522,7 +474,7 @@ fn read_capability_config_domains_default_empty() {
 #[test]
 #[serial]
 fn parse_capability_toml_errors_when_not_in_any_tap() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	default_tap_dir();
 	let err = parse_capability_toml("no-such-cap", &HashMap::new()).expect_err("must fail");
 	assert!(err.to_string().contains("not found"));
@@ -531,7 +483,7 @@ fn parse_capability_toml_errors_when_not_in_any_tap() {
 #[test]
 #[serial]
 fn parse_capability_toml_resolves_default_provider_and_fields() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let tap = default_tap_dir();
 	let cap_dir = tap.join("capabilities").join("deploy-helper");
 	write_file(
@@ -559,7 +511,7 @@ fn parse_capability_toml_resolves_default_provider_and_fields() {
 #[test]
 #[serial]
 fn parse_capability_toml_provider_override_selects_file() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let tap = default_tap_dir();
 	let cap_dir = tap.join("capabilities").join("deploy-helper");
 	write_file(&cap_dir.join("config.toml"), "triggers = [\"deploy\"]\n");
@@ -577,7 +529,7 @@ fn parse_capability_toml_provider_override_selects_file() {
 #[test]
 #[serial]
 fn parse_capability_toml_resolves_bare_baseline_and_org_prefixed_refs() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let data_dir = crate::directories::get_octomind_data_dir().expect("data dir");
 	let baseline = default_tap_dir();
 	let acme = user_tap_dir(&data_dir, "acme/tools");
@@ -605,7 +557,7 @@ fn parse_capability_toml_resolves_bare_baseline_and_org_prefixed_refs() {
 #[test]
 #[serial]
 fn list_all_capabilities_lists_installed_sorted() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let tap = default_tap_dir();
 	for name in ["z-cap", "a-cap"] {
 		let cap_dir = tap.join("capabilities").join(name);
@@ -621,7 +573,7 @@ fn list_all_capabilities_lists_installed_sorted() {
 #[test]
 #[serial]
 fn list_all_capabilities_reuses_one_read_until_a_tap_changes() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let tap = default_tap_dir();
 	let add = |name: &str| {
 		let cap_dir = tap.join("capabilities").join(name);
@@ -803,7 +755,7 @@ fn resolve_capabilities_keeps_capability_when_env_key_set() {
 #[test]
 #[serial]
 fn parse_capability_toml_gates_on_every_wiring_placeholder() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let cap_dir = default_tap_dir().join("capabilities").join("wiring-keys");
 	write_file(&cap_dir.join("config.toml"), "triggers = [\"t\"]\n");
 	write_file(
@@ -848,7 +800,7 @@ fn resolve_capabilities_dedupes_servers_by_name() {
 #[test]
 #[serial]
 fn resolve_capabilities_rejects_unknown_tap_prefix() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let err = resolve_capabilities(
 		"capabilities = [\"acme/thing\"]\n",
 		Path::new("/nonexistent"),
@@ -967,7 +919,7 @@ fn age_beyond_ttl(path: &Path) {
 async fn fetch_manifest_errors_when_cache_dir_cannot_be_created() {
 	// The data dir exists, but `agents` inside it is a file, so creating the
 	// cache dir underneath fails after the data dir itself resolves fine.
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let data_dir = crate::directories::get_octomind_data_dir().expect("data dir");
 	std::fs::write(data_dir.join("agents"), "not a directory").expect("write blocker");
 	default_tap_dir();
@@ -984,7 +936,7 @@ async fn fetch_manifest_errors_when_cache_dir_cannot_be_created() {
 #[tokio::test]
 #[serial]
 async fn fetch_manifest_first_tap_wins_on_duplicate_manifests() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let data_dir = crate::directories::get_octomind_data_dir().expect("data dir");
 	default_tap_dir(); // load_taps() requires the default tap dir to exist
 	let first = user_tap_dir(&data_dir, "probe/first");
@@ -1007,7 +959,7 @@ async fn fetch_manifest_first_tap_wins_on_duplicate_manifests() {
 #[serial]
 #[cfg(unix)]
 async fn fetch_manifest_errors_on_unreadable_fresh_cache() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	default_tap_dir();
 	let cache_file = built_in_cache_file("locked");
 	std::fs::write(&cache_file, "cached manifest").expect("write cache");
@@ -1027,7 +979,7 @@ async fn fetch_manifest_errors_on_unreadable_fresh_cache() {
 #[serial]
 #[cfg(unix)]
 async fn fetch_manifest_serves_stale_cache_and_refreshes_in_background() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let default_tap = default_tap_dir();
 	write_agent_manifest(&default_tap, "stale", "# fresh tap manifest\n");
 
@@ -1062,7 +1014,7 @@ async fn fetch_manifest_serves_stale_cache_and_refreshes_in_background() {
 #[serial]
 #[cfg(unix)]
 fn list_all_tap_agents_skips_broken_unreadable_and_duplicate_entries() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let data_dir = crate::directories::get_octomind_data_dir().expect("data dir");
 	let default_tap = default_tap_dir();
 
@@ -1100,7 +1052,7 @@ fn list_all_tap_agents_skips_broken_unreadable_and_duplicate_entries() {
 #[serial]
 #[cfg(unix)]
 fn list_all_tap_workflows_skips_unreadable_and_non_utf8_entries() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let data_dir = crate::directories::get_octomind_data_dir().expect("data dir");
 	let default_tap = default_tap_dir();
 	let workflows = default_tap.join("workflows");
@@ -1142,7 +1094,7 @@ fn list_all_tap_workflows_skips_unreadable_and_non_utf8_entries() {
 #[test]
 #[serial]
 fn parse_capability_toml_skips_taps_with_missing_directories() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let data_dir = crate::directories::get_octomind_data_dir().expect("data dir");
 	let default_tap = default_tap_dir();
 	let cap_dir = default_tap.join("capabilities").join("probe-cap");
@@ -1162,7 +1114,7 @@ fn parse_capability_toml_skips_taps_with_missing_directories() {
 #[serial]
 #[cfg(unix)]
 fn parse_capability_toml_surfaces_provider_file_failures() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let default_tap = default_tap_dir();
 
 	let unreadable = default_tap.join("capabilities").join("unreadable-cap");
@@ -1188,7 +1140,7 @@ fn parse_capability_toml_surfaces_provider_file_failures() {
 #[test]
 #[serial]
 fn parse_capability_toml_collects_env_keys_and_skips_malformed_servers() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let default_tap = default_tap_dir();
 	let cap_dir = default_tap.join("capabilities").join("wired-cap");
 	std::fs::create_dir_all(&cap_dir).expect("create capability dir");
@@ -1239,7 +1191,7 @@ type = "http"
 #[serial]
 #[cfg(unix)]
 fn list_all_capabilities_skips_broken_unreadable_and_duplicate_entries() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let data_dir = crate::directories::get_octomind_data_dir().expect("data dir");
 	let default_tap = default_tap_dir();
 

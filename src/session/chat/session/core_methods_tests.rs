@@ -16,6 +16,7 @@
 //! compressed-knowledge insertion and builder wiring.
 
 use super::*;
+use crate::directories::test_support::SharedDataDir;
 
 fn test_config() -> Config {
 	let mut config: Config =
@@ -40,31 +41,6 @@ fn multimodal_session() -> ChatSession {
 	session.model = "openrouter:vendor/unknown-multimodal-model".to_string();
 	session.session.info.model = session.model.clone();
 	session
-}
-
-/// Sandbox `OCTOMIND_DATA_DIR` at a fresh tempdir for the guard's lifetime.
-/// Tests using it must stay `#[serial]` — env vars are process-global.
-struct DataDirGuard {
-	_dir: tempfile::TempDir,
-	previous: Option<std::ffi::OsString>,
-}
-
-impl DataDirGuard {
-	fn new() -> Self {
-		let previous = std::env::var_os("OCTOMIND_DATA_DIR");
-		let dir = tempfile::tempdir().unwrap();
-		std::env::set_var("OCTOMIND_DATA_DIR", dir.path());
-		Self { _dir: dir, previous }
-	}
-}
-
-impl Drop for DataDirGuard {
-	fn drop(&mut self) {
-		match self.previous.take() {
-			Some(value) => std::env::set_var("OCTOMIND_DATA_DIR", value),
-			None => std::env::remove_var("OCTOMIND_DATA_DIR"),
-		}
-	}
 }
 
 async fn initialized_named_session(name: &str) -> ChatSession {
@@ -163,7 +139,7 @@ fn test_insert_compressed_knowledge() {
 #[serial_test::serial]
 #[tokio::test]
 async fn initialize_creates_new_session_and_persists_messages() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let config = test_config();
 	let params = SessionInitParams::new(&config, "assistant");
 	let mut session = ChatSession::initialize(params)
@@ -184,7 +160,7 @@ async fn initialize_creates_new_session_and_persists_messages() {
 #[serial_test::serial]
 #[tokio::test]
 async fn initialize_resume_missing_session_errors() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let config = test_config();
 	let params = SessionInitParams::new(&config, "assistant").with_resume("definitely-not-here".to_string());
 
@@ -198,7 +174,7 @@ async fn initialize_resume_missing_session_errors() {
 #[serial_test::serial]
 #[tokio::test]
 async fn initialize_named_existing_session_resumes_transcript() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let first = initialized_named_session("core-init-resume").await;
 	let original_name = first.session.info.name.clone();
 
@@ -230,7 +206,7 @@ async fn initialize_resume_puts_the_logged_plan_and_schedule_into_the_session_st
 	use crate::mcp::core::plan::storage::{ExecutionPlan, PlanStatus, PlanStorage};
 	use crate::mcp::orchestration::schedule::storage::{ScheduleAction, ScheduleEntry};
 
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let first = initialized_named_session("core-init-plan-schedule").await;
 	let name = first.session.info.name.clone();
 	let plan = ExecutionPlan {
@@ -306,7 +282,7 @@ async fn initialize_resume_puts_the_logged_plan_and_schedule_into_the_session_st
 #[serial_test::serial]
 #[tokio::test]
 async fn initialize_resume_keeps_raw_notes_but_restores_visible_answers() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let mut first = initialized_named_session("core-init-internal-notes").await;
 	let config = test_config();
 	let answer = "Final answer.\n<system>private context</system>\n<sub>{\"state\":\"done\",\"focus\":\"finished\",\"next\":null,\"carry\":[]}</sup>";
@@ -328,7 +304,7 @@ async fn initialize_resume_keeps_raw_notes_but_restores_visible_answers() {
 #[serial_test::serial]
 #[tokio::test]
 async fn initialize_explicit_resume_of_corrupted_file_errors() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let sessions_dir = crate::session::persistence::get_sessions_dir().unwrap();
 	let corrupted = sessions_dir.join("core-init-corrupt.jsonl.zst");
 	std::fs::write(&corrupted, b"this is not a zstd stream").unwrap();
@@ -346,7 +322,7 @@ async fn initialize_explicit_resume_of_corrupted_file_errors() {
 #[serial_test::serial]
 #[tokio::test]
 async fn initialize_named_corrupted_file_falls_back_to_new_session() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let sessions_dir = crate::session::persistence::get_sessions_dir().unwrap();
 	let corrupted = sessions_dir.join("core-init-fallback.jsonl.zst");
 	std::fs::write(&corrupted, b"this is not a zstd stream").unwrap();
@@ -368,7 +344,7 @@ async fn initialize_named_corrupted_file_falls_back_to_new_session() {
 #[serial_test::serial]
 #[tokio::test]
 async fn initialize_resume_recent_without_match_creates_new() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let config = test_config();
 	let params = SessionInitParams::new(&config, "assistant").with_resume_recent(true);
 	let session = ChatSession::initialize(params)
@@ -382,16 +358,14 @@ async fn initialize_resume_recent_without_match_creates_new() {
 #[serial_test::serial]
 #[tokio::test]
 async fn initialize_resume_recent_finds_project_session() {
-	let _data = DataDirGuard::new();
-	// Session names embed the project basename as a dash-delimited segment
-	// (`find_most_recent_session_for_project` matches `-{basename}-`).
+	let _data = SharedDataDir::new();
 	let basename = std::env::current_dir()
 		.expect("cwd")
 		.file_name()
 		.and_then(|n| n.to_str())
 		.expect("cwd basename")
 		.to_string();
-	let crafted_name = format!("991231-{basename}-2359-abcd");
+	let crafted_name = format!("991231-{basename}-2359-session10");
 	let mut first = initialized_named_session(&crafted_name).await;
 	first.model = "ollama:resume-recent".to_string();
 	first.session.info.model = first.model.clone();
@@ -672,16 +646,17 @@ async fn test_attach_video_from_tilde_path_sets_pending_video() {
 #[serial_test::serial]
 #[tokio::test]
 async fn reinitialize_for_role_replaces_system_prompt_and_saves() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _lock = crate::session::chat::test_support::ENV_LOCK.lock().await;
 	let config = test_config();
+	let mut live_config = config.clone();
 
 	let dir = tempfile::tempdir().unwrap();
 	let mut session = ChatSession::for_tests(vec![message("system", "old system prompt"), message("user", "hi")]);
 	session.session.session_file = Some(dir.path().join("session.jsonl.zst"));
 
 	session
-		.reinitialize_for_role("core", &config)
+		.reinitialize_for_role("core", &config, &mut live_config)
 		.await
 		.expect("role reinitialization");
 
@@ -701,15 +676,16 @@ async fn reinitialize_for_role_replaces_system_prompt_and_saves() {
 #[serial_test::serial]
 #[tokio::test]
 async fn reinitialize_for_role_without_system_first_message_errors() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _lock = crate::session::chat::test_support::ENV_LOCK.lock().await;
 	let config = test_config();
+	let mut live_config = config.clone();
 
 	let mut session = ChatSession::for_tests(vec![message("user", "no system here")]);
 	session.session.session_file = Some(tempfile::tempdir().unwrap().keep());
 
 	let err = session
-		.reinitialize_for_role("core", &config)
+		.reinitialize_for_role("core", &config, &mut live_config)
 		.await
 		.expect_err("non-system first message must fail");
 	assert!(err.to_string().contains("Expected first message to be system"), "{err}");
@@ -718,16 +694,17 @@ async fn reinitialize_for_role_without_system_first_message_errors() {
 #[serial_test::serial]
 #[tokio::test]
 async fn reinitialize_for_role_on_empty_session_adds_system_message() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _lock = crate::session::chat::test_support::ENV_LOCK.lock().await;
 	let config = test_config();
+	let mut live_config = config.clone();
 
 	let mut session = ChatSession::for_tests(Vec::new());
 	let session_dir = tempfile::tempdir().expect("session dir");
 	session.session.session_file = Some(session_dir.path().join("session.jsonl.zst"));
 
 	session
-		.reinitialize_for_role("core", &config)
+		.reinitialize_for_role("core", &config, &mut live_config)
 		.await
 		.expect("empty session reinitializes");
 
@@ -757,11 +734,13 @@ fn seed_session_log(name: &str, lines: Vec<serde_json::Value>) {
 		"session_info": info,
 	})];
 	all.extend(lines);
+	// Every line ends with its newline, the way `append_to_session_file` writes
+	// each entry: a log whose last line is unterminated swallows the next append
+	// into that line, and the reader then drops both.
 	let payload = all
 		.iter()
-		.map(|l| serde_json::to_string(l).unwrap())
-		.collect::<Vec<_>>()
-		.join("\n");
+		.map(|l| format!("{}\n", serde_json::to_string(l).unwrap()))
+		.collect::<String>();
 	let compressed = zstd::encode_all(payload.as_bytes(), 3).expect("compress log");
 	std::fs::write(sessions_dir.join(format!("{name}.jsonl.zst")), compressed).expect("write session log");
 }
@@ -769,7 +748,7 @@ fn seed_session_log(name: &str, lines: Vec<serde_json::Value>) {
 #[serial_test::serial]
 #[tokio::test]
 async fn resume_restores_role_and_critical_knowledge_from_log() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let user_msg = crate::session::Message {
 		role: "user".to_string(),
 		content: "resumed question".to_string(),
@@ -781,9 +760,27 @@ async fn resume_restores_role_and_critical_knowledge_from_log() {
 			serde_json::json!({"type": "COMMAND", "command": "/role task_refiner"}),
 			serde_json::json!({"type": "KNOWLEDGE_ENTRY", "content": "keep the widget minimal"}),
 			serde_json::to_value(&user_msg).unwrap(),
+			serde_json::to_value(message(
+				"user",
+				"<skill name=\"foreign\" tap_namespace=\"assistant\">\nSTALE INSTRUCTIONS\n</skill>",
+			))
+			.unwrap(),
+			serde_json::to_value(message(
+				"user",
+				"<skill name=\"unclassified\">\nLEGACY UNVERIFIED INSTRUCTIONS\n</skill>",
+			))
+			.unwrap(),
+			serde_json::to_value(message(
+				"user",
+				"<skill name=\"local\" source=\"local\">\nLOCAL INSTRUCTIONS\n</skill>",
+			))
+			.unwrap(),
 		],
 	);
 
+	let sid = "cov-resume-runtime".to_string();
+	crate::session::context::register_active_skill(&sid, "foreign", Some("assistant"));
+	crate::session::context::register_active_skill(&sid, "local", None);
 	let config = test_config();
 	let params = SessionInitParams::new(&config, "assistant").with_resume("cov-resume-runtime".to_string());
 	let session = ChatSession::initialize(params).await.expect("resume seeded session");
@@ -800,12 +797,29 @@ async fn resume_restores_role_and_critical_knowledge_from_log() {
 		session.session.messages.iter().any(|m| m.content == "resumed question"),
 		"transcript messages must be restored"
 	);
+	assert!(session
+		.session
+		.messages
+		.iter()
+		.any(|m| m.content.contains("LOCAL INSTRUCTIONS")));
+	assert!(session
+		.session
+		.messages
+		.iter()
+		.any(|m| m.content.contains("Earlier skill 'foreign'")));
+	assert!(session
+		.session
+		.messages
+		.iter()
+		.all(|m| !m.content.contains("STALE INSTRUCTIONS") && !m.content.contains("LEGACY UNVERIFIED INSTRUCTIONS")));
+	assert_eq!(crate::session::context::get_active_skills(&sid), ["local"]);
+	crate::session::context::cleanup_session(&sid);
 }
 
 #[serial_test::serial]
 #[tokio::test]
 async fn resume_preserves_saved_model_and_honors_explicit_overrides() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let mut config = test_config();
 	for role_model in [None, Some("ollama:role-model".to_string())] {
 		let role = config
@@ -853,7 +867,7 @@ async fn resume_preserves_saved_model_and_honors_explicit_overrides() {
 async fn model_command_survives_resume_and_later_cli_override() {
 	use crate::session::chat::session::commands::{process_command, CommandOutput, CommandResult};
 
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let mut config = test_config();
 	seed_session_log(
 		"model-roundtrip",
@@ -913,7 +927,7 @@ async fn model_command_survives_resume_and_later_cli_override() {
 async fn setup_validates_resumed_model_instead_of_configured_model() {
 	use crate::session::chat::session::{setup_and_initialize_session, GenericSessionArgs};
 
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let mut config = test_config();
 	config.max_session_tokens_threshold = 0;
 	config.model_profile.model = "missing-provider:configured".to_string();
@@ -936,6 +950,43 @@ async fn setup_validates_resumed_model_instead_of_configured_model() {
 		.err()
 		.expect("the actual override provider must be validated");
 	assert!(error.to_string().contains("missing-provider"));
+}
+
+#[serial_test::serial]
+#[tokio::test]
+async fn setup_effort_wins_over_the_logged_level_and_stays_on_resume() {
+	use crate::config::ReasoningEffortConfig;
+	use crate::session::chat::session::{setup_and_initialize_session, GenericSessionArgs};
+
+	let _data = SharedDataDir::new();
+	let mut config = test_config();
+	config.max_session_tokens_threshold = 0;
+	seed_session_log(
+		"setup-resume-effort",
+		vec![
+			// A provider that needs no key, so resuming passes the credential check.
+			serde_json::json!({"type": "COMMAND", "command": "/model ollama:selected"}),
+			serde_json::json!({"type": "COMMAND", "command": "/effort low"}),
+		],
+	);
+	let mut args = GenericSessionArgs::resume("setup-resume-effort".to_string(), "assistant".to_string());
+	args.mode = "jsonl".to_string();
+	let (session, _, _, _, _) = setup_and_initialize_session(&args, &config, false)
+		.await
+		.expect("resume with the logged level");
+	assert_eq!(session.reasoning_effort, Some(ReasoningEffortConfig::Low));
+
+	args.reasoning_effort = Some(ReasoningEffortConfig::High);
+	let (session, _, _, _, _) = setup_and_initialize_session(&args, &config, false)
+		.await
+		.expect("resume with a named level");
+	assert_eq!(session.reasoning_effort, Some(ReasoningEffortConfig::High));
+
+	args.reasoning_effort = None;
+	let (session, _, _, _, _) = setup_and_initialize_session(&args, &config, false)
+		.await
+		.expect("resume without naming a level");
+	assert_eq!(session.reasoning_effort, Some(ReasoningEffortConfig::High));
 }
 
 #[tokio::test]
@@ -1017,7 +1068,7 @@ async fn supervisor_turn_split_excludes_history_and_abandoned_turns() {
 #[serial_test::serial]
 #[tokio::test]
 async fn a_read_only_session_stays_read_only_on_resume_with_or_without_the_flag() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let config = test_config();
 
 	// Started read-only: resuming without the flag keeps it.
@@ -1054,20 +1105,33 @@ async fn a_read_only_session_stays_read_only_on_resume_with_or_without_the_flag(
 #[serial_test::serial]
 #[tokio::test]
 async fn fresh_bound_tap_cannot_claim_an_existing_named_transcript() {
-	let _data = DataDirGuard::new();
-	let first = initialized_named_session("tap-developer-run1").await;
+	let _data = SharedDataDir::new();
+	let taken = crate::session::tap_runs::generate_id("developer").unwrap();
+	let first = initialized_named_session(&taken).await;
 	let file = first.session.session_file.unwrap();
 	let before = std::fs::read(&file).unwrap();
 	let mut config = test_config();
 	config.bound_tap_run = true;
-	assert!(ChatSession::initialize(
-		SessionInitParams::new(&config, "assistant").with_name("tap-developer-run1".into())
-	)
-	.await
-	.is_err());
+	assert!(
+		ChatSession::initialize(SessionInitParams::new(&config, "assistant").with_name(taken.clone()))
+			.await
+			.is_err()
+	);
 	assert_eq!(std::fs::read(file).unwrap(), before);
+	// A lost counter starts over; the generator skips the transcript already named so.
+	let counter = crate::directories::get_sessions_dir()
+		.unwrap()
+		.join("handles")
+		.join("global")
+		.join("run");
+	std::fs::remove_file(counter).unwrap();
 	let id = crate::session::tap_runs::generate_id("developer").unwrap();
-	assert_eq!(id, "tap-developer-run2");
+	assert_ne!(id, taken);
+	assert_eq!(
+		octolib::utils::scoped_id::strip_name(&id),
+		Some("tap-developer"),
+		"{id}"
+	);
 	let fresh = ChatSession::initialize(SessionInitParams::new(&config, "assistant").with_name(id.clone()))
 		.await
 		.unwrap();

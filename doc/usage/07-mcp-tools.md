@@ -233,11 +233,13 @@ An agent that declares the `orchestration` capability can also start copies of i
 | `prompt` | string | Task for `run` (the runtime matches it to an agent), user message for `send`, or capability intent for `capability`. Required for those actions. |
 | `role` | string | Agent to start for a new `run` without matching: an agent name (`developer`), among the agents the caller may reach. Optional. Ignored when resuming with `session`. For `persist` and `unpersist`: the tag `create` returned. |
 | `readonly` | boolean | With `run`, `true` starts the child in a read-only session: only tools whose MCP `readOnlyHint` annotation is true are offered and can run, so the child has no shell and cannot delegate. Optional, default `false`. A run keeps the mode it started with: `true` together with `session` on a run that was started writable is an error. |
-| `session` | string | Run id (e.g. `tap-developer-run3`). Required for `stop` and `send`. For `run`, supply this to resume an existing run instead of starting a new one. |
+| `session` | string | Run id (e.g. `tap-developer-red-door`). Required for `stop` and `send`. For `run`, supply this to resume an existing run instead of starting a new one. |
 | `workdir` | string | Working directory the role operates in. Optional — defaults to the parent session's current cwd. |
 | `name` | string | Lowercase slug naming the role for `create`; workflow name for `workflow`. |
 | `description`, `system` | strings | Required for `create`: a one-line description and the system prompt. |
-| `model`, `tools` | string, array of strings | Optional model and tool names for `create`. Omitted `tools` means no tools. Each name must be a tool the creator can call now; tools of the orchestration, runtime and local servers, and `code`, `search_tools`, `context`, cannot be granted. |
+| `model` | string | Optional. For `create`, sets the role’s default model; omit it to inherit the configured model. For `run`, overrides the model for a new or resumed child session without changing the role. Omit it on resume to keep the session’s saved model. |
+| `effort` | string | Optional, `run` only: `none`, `low`, `medium`, `high`, `xhigh` or `max`. Overrides the reasoning effort of a new or resumed child session. Omit it to use the role's configured level; a resumed run keeps the level it started with. |
+| `tools` | array of strings | Optional tool names for `create`. Omitted `tools` means no tools. Each name must be a tool the creator can call now; tools of the orchestration, runtime and local servers, and `code`, `search_tools`, `context`, cannot be granted. |
 | `input` | string | Input text for `workflow` (required with `name`). |
 
 | Action | Description |
@@ -256,9 +258,9 @@ An agent that declares the `orchestration` capability can also start copies of i
 {"action": "run", "prompt": "Review src/main.rs and report concrete bugs."}
 {"action": "run", "prompt": "Audit this auth module", "role": "developer"}
 {"action": "list"}
-{"action": "send", "session": "tap-developer-run3", "prompt": "Also check cancellation before you finish."}
-{"action": "stop", "session": "tap-developer-run3"}
-{"action": "run", "session": "tap-developer-run3", "prompt": "Check the error handling too."}
+{"action": "send", "session": "tap-developer-red-door", "prompt": "Also check cancellation before you finish."}
+{"action": "stop", "session": "tap-developer-red-door"}
+{"action": "run", "session": "tap-developer-red-door", "prompt": "Check the error handling too."}
 ```
 
 Replace the sample session IDs with IDs returned by `run` or `list`.
@@ -266,13 +268,13 @@ Replace the sample session IDs with IDs returned by `run` or `list`.
 #### Agent matching
 
 The candidates are the agents the caller may reach. A base agent with the `orchestration` capability reaches the variants of its own namespace. Its `# Uses:` header adds agents: a comma-separated list of `<namespace>`, `<namespace>:<variant>` or `*` for every other
-agent, variants included. The header is read only on a base agent; a variant reaches only copies of itself. An agent with the header declares the `orchestration` capability; in the community tap `assistant` has `# Uses: *` and other agents list the agents that take over part of their own work, for example `developer` lists `designer` and `security-analyst`. An agent with the header starts a copy of itself only with `role` set to its own name; a run without `role` never picks the caller. A caller that is not a tap agent, such as a role from your local config, reaches every installed agent.
-Candidates are ranked by cosine similarity between the prompt and each agent's title and description, which needs the
-local embedding model. The best one gets the task when it clears a score threshold and a margin over the second best.
+agent, variants included. The header is read only on a base agent; a variant reaches only copies of itself. An agent with the header declares the `orchestration` capability; in the community tap `assistant` has `# Uses: *` and other agents list the agents that take over part of their own work. Read the caller’s `# Uses:` header for its current handoffs. An agent with the header starts a copy of itself only with `role` set to its own name; a run without `role` never picks the caller. A caller that is not a tap agent, such as a role from your local config, reaches every installed agent.
+Automatic matching uses cosine similarities from the local embedding model:
 
-When nothing matches, `run` starts nothing and returns an error that lists the five best-ranked candidates by name,
-title and description. The caller can send the task again with `role` set to one of those names: that agent starts
-without matching. `role` reaches only the same candidates. A `role` outside the caller's reach is refused with an error that lists the names it can pass instead. A
+1. Score each reachable agent's title and description. The winner needs a score of at least 0.70 and a lead of at least 0.08 over the reachable runner-up.
+2. If no header wins, score every catalog agent again: 30% header score plus 70% of the best match against an owned skill's title and description. Keep the header score for an agent with no owned skills. Start an agent only if it is reachable, scores at least 0.62, and leads every other catalog agent, including unreachable ones, by at least 0.06. A plugin cannot replace the result or override an abstention.
+
+Routing compares metadata only; it does not load a skill. If nothing matches, `run` starts nothing and lists up to five closest reachable headers for diagnosis. When the user or the caller’s instructions specify an exact role, pass it directly, even after a no-match. The name need not appear in the suggestions; Tap checks reachability. Do not guess a role to force a handoff. A `role` outside the caller's reach is refused with an error that lists the names it can pass instead. A
 caller that reaches no agent gets `No agent matches this task. Do it with the tools you have, or report that it is
 outside what you can do.`
 
@@ -444,26 +446,26 @@ For a local HTTP MCP server already listening at this endpoint, call `mcp` in se
 
 ### `skill` — Skill Management from Taps
 
-Manage local, tap, and MCP skills (reusable instruction packs).
+Manage local, tap, Agent Plugin, and MCP skills. The manual catalog includes tap skills from every installed agent namespace. Use the listed `namespace/name` for a skill from another namespace. That loads instructions only: no capabilities, bundled resources, or validators. Automatic activation and startup preloads remain owner-scoped.
 
 **Parameters:**
 
 | Parameter | Type / requirement | Meaning |
 |-----------|--------------------|---------|
 | `action` | string, required | `"list"`, `"use"`, `"forget"` |
-| `name` | string | Local skill name or server-qualified MCP skill reference (required for `use` and local `forget`) |
+| `name` | string | Bare skill name, cross-namespace tap reference (`namespace/name`), or server-qualified MCP skill reference (required for `use` and for forgetting a local or tap skill) |
 | `resource` | string | Supporting file URI for MCP skill `use` |
 | `manifest` | string | Manifest identifier from MCP skill `use`, required for supporting files |
 | `pattern` | string | Substring filter (for `list`) |
 | `offset` | integer | Pagination offset (default: 0) |
 | `limit` | integer | Max results (default: 20) |
 
-Call `skill` to list, activate, then forget an installed skill. Replace `code-review` with a name from `list`:
+Call `skill` to list, activate, then forget an installed skill. From outside `developer`, for example:
 
 ```jsonl
-{"action": "list", "limit": 20}
-{"action": "use", "name": "code-review"}
-{"action": "forget", "name": "code-review"}
+{"action": "list", "pattern": "spec-authoring"}
+{"action": "use", "name": "developer/spec-authoring"}
+{"action": "forget", "name": "developer/spec-authoring"}
 ```
 
 Activation injects instructions; forgetting removes the active entry and lets the next automatic compression clean up
@@ -476,9 +478,9 @@ the skill and returns its verified instructions as tool output. To read a suppor
 a session that can answer elicitation. Existing session tool permissions apply.
 
 **Skill resources:** Skills can include `scripts/`, `references/`, and `assets/` subdirectories. When activated, a
-resource catalog with absolute paths is provided.
+resource catalog with absolute paths is provided for local and owner-namespace activation.
 
-> **Internal note:** the dispatcher also accepts a `use_silent` action used for silent / auto-activation (env-loaded skills, `/skill` activation). It is not part of the JSON schema enum — the user/AI-facing actions are only `list`, `use`, and `forget`.
+> **Internal note:** `use_silent` handles owner-scoped preloads; `use_manual_silent` handles `/skill`. Neither is exposed in the tool schema.
 
 To force-load an installed skill at session startup, use its exact name:
 
@@ -533,8 +535,10 @@ owns it.
 **Auto-activation.** Capabilities also auto-activate before each API call when the user's message strongly matches a
 capability's hand-authored triggers (semantic match via local embedding, no LLM in the loop). Activation uses a
 similarity threshold of 0.68 with a 0.05 abstain-on-tie margin and considers the top 3 trigger scores; the active set is
-bounded by an LRU eviction policy (soft cap of 4). See [Token
-Efficiency](16-token-efficiency.md#deterministic-auto-activation) for the full algorithm.
+bounded by an LRU eviction policy (soft cap of 4) only when `mcp.code_mode = false`. See [Token
+Efficiency](16-token-efficiency.md#deterministic-auto-activation) for the full algorithm. In code mode, when a matched
+capability's tools are already callable on the role's configured external servers, the runtime skips activation.
+Call those tools in a script; an inactive capability marker does not mean its tools are unavailable.
 
 **Boot-time forcing.** Use `OCTOMIND_CAPABILITIES` to force-enable a comma-separated list of capabilities at startup.
 Every comma-delimited value must be the exact installed capability directory/name; this path does not perform semantic
@@ -600,7 +604,9 @@ it has no second parameter for text.
 - `await server.tool({...})` resolves to the tool's text output. A tool that declares an MCP `outputSchema` resolves to
   its structured result instead, typed from that schema; the list shows the type after `->`. A failed tool throws an
   `Error`, and so does a tool that declares an output schema but returns no structured result.
-- The value of the last expression, or of `return`, is the result. `print(...)` adds lines to it.
+- The value of the last expression, or of `return`, is the result. `print(...)` adds lines to it. Text is shown as it
+  is, and any other value as JSON, with one exception: a list of texts where at least one spans lines (the files a
+  `Promise.all` read) is shown text by text, each under a line that names its place, such as `── 2 of 5 ──`.
 - `Promise.all` runs calls at the same time. `sleep(ms)` waits.
 - No imports, files, network or process access. Tools are the only way out.
 - Limits: 256 MB of script memory, 1 MB of printed and returned text, one hour in total. A script that computes for
@@ -653,6 +659,35 @@ code_mode = false
 
 The embedded compiler is rebuilt with `assets/typescript/vendor.sh` (pinned version, checksum-verified), which writes
 the files next to it.
+
+## Long-Running Tool Calls
+
+A call to an MCP server, a project tool or `code` may run longer than its round should wait. `[mcp]`
+`async_yield_seconds` (default `0`, off) is how long a call may run before the round is answered without it. The
+call is neither restarted nor cut short: it goes on where it was, as a job of the session — listed by `/status`,
+stopped through `monitor` like any job — and its result reaches the model when it ends.
+
+The call keeps its place in the turn's order across that hand-off: a later write waits for a handed-off write, and a
+read does not observe one.
+
+What the model is told depends on its provider.
+
+**A model that takes async tool results natively.** Only a provider that reports the model capable of it on that
+endpoint — Anthropic's own API does, through its Models API — is answered the way Anthropic's
+[Make tool calls async](https://platform.claude.com/docs/en/agents-and-tools/tool-use/make-tool-calls-async) defines it:
+
+- The call's first result is short and says the call is still running; it is sent with `tool_result_status: "running"`.
+  Every request that offers tools to such a session offers the `wait` tool as well.
+- `wait` is held while a call is running, until a result arrives, the user sends a message, the turn is cancelled or
+  `timeout_seconds` passes, whichever comes first. The hold never exceeds `[mcp] async_max_wait_seconds` (default
+  `600`). A `wait` call that is not alone in its response, or that finds nothing running, is answered at once.
+- When the call ends, its outcome is sent as a second result of the same call, with `completed` or `failed`. Its
+  content is what the tool returned, capped as any tool result is.
+
+**Any other model** gets an ordinary result that names the job and says the output will arrive as the next message.
+It does, as the job's delivery: once, as text.
+
+A `code` script is not handed off this way: it awaits the calls it makes and resolves to their result.
 
 ## External Filesystem Tools
 
@@ -707,6 +742,7 @@ that data tree. Exact role names matter for `auto_bind`.
 - [Runtime tools](../../src/mcp/runtime/mod.rs)
 - [Schedules and monitors](../../src/mcp/orchestration/mod.rs)
 - [External server lifecycle](../../src/mcp/health_monitor.rs)
+- [Long-running tool calls](../../src/session/chat/response/async_calls.rs)
 
 ## See also
 

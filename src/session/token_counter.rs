@@ -14,6 +14,8 @@
 
 // Token counting utilities
 
+use crate::providers::ProviderFactory;
+use crate::session::image::{ImageAttachment, ImageProcessor};
 use std::sync::OnceLock;
 use tiktoken_rs::{cl100k_base, CoreBPE};
 
@@ -143,26 +145,284 @@ fn suffix_to_tokens(text: &str, max_tokens: usize) -> &str {
 
 /// Calculate tokens for a single message including ALL fields
 ///
-/// Implements OpenAI's official token counting formula:
-/// - Base overhead: 3 tokens per message
-/// - role, content, tool_calls, thinking, name, images
-///
-/// Based on: <https://github.com/openai/openai-cookbook/blob/main/examples/How_to_count_tokens_with_tiktoken.ipynb>
+/// The text fields implement OpenAI's official token counting formula: 3 tokens
+/// of per-message overhead plus role, content, tool_calls, thinking and name —
+/// <https://github.com/openai/openai-cookbook/blob/main/examples/How_to_count_tokens_with_tiktoken.ipynb>.
+/// Images are the exception: with no model here there is no provider rule to
+/// apply, so they are priced with the generic per-pixel estimate. Use
+/// `estimate_sent_message_tokens` to price them as the provider bills them.
 pub fn estimate_message_tokens(message: &crate::session::Message) -> usize {
-	message_tokens(message, true)
+	message_tokens(message, true, ImageBilling::PixelsPer750)
 }
 
-/// Tokens of a message as the provider serving `model` will receive it. The
-/// one field that differs from the stored message is `thinking`: most providers
-/// never see historical reasoning again (see `model_replays_thinking`), and a
-/// long agentic turn stores far more reasoning than transcript, so counting it
-/// inflates every context decision — the compression fire line, the ceiling
-/// margin, cache checkpoints and the pre-flight size check.
+/// Tokens of a message as the provider serving `model` will receive it. Two
+/// fields differ from the stored message. `thinking`: most providers never see
+/// historical reasoning again (see `model_replays_thinking`), and a long agentic
+/// turn stores far more reasoning than transcript. `images`: a model without
+/// vision never receives them at all, and every other model bills them by its own
+/// rule. Counting either as stored inflates context decisions — the compression
+/// fire line, the ceiling margin, cache checkpoints and the pre-flight size check.
 pub fn estimate_sent_message_tokens(message: &crate::session::Message, model: &str) -> usize {
-	message_tokens(message, crate::session::model_utils::model_replays_thinking(model))
+	message_tokens(
+		message,
+		crate::session::model_utils::model_replays_thinking(model),
+		image_billing_for(message, Some(model)),
+	)
 }
 
-fn message_tokens(message: &crate::session::Message, count_thinking: bool) -> usize {
+/// Price floor for one image the model receives: a sent image always costs
+/// tokens, and the estimate stays at or above the flat 85 it replaced, so a small
+/// image can never be counted as nearly free.
+const MIN_IMAGE_TOKENS: u64 = 85;
+
+/// OpenAI's tile rule first fits an image into 2048x2048.
+const OPENAI_TILE_RESIZE_MAX_SIDE: u64 = 2048;
+/// Then shrinks it so the shortest side is 768 — what most screenshots land on.
+const OPENAI_TILE_MAX_SHORT_SIDE: u64 = 768;
+/// Then bills every 512px square of what is left.
+const OPENAI_TILE_SIDE: u64 = 512;
+
+const OPENAI_PATCH_SIDE: u64 = 32;
+/// OpenAI's default patch multiplier: 1.2 tokens per patch, exact as 12/10.
+const OPENAI_PATCH_MULTIPLIER: (u64, u64) = (12, 10);
+/// The largest side any OpenAI model accepts; a model that sets no patch budget
+/// is never shrunk below it.
+const OPENAI_MAX_PIXEL_SIDE: u64 = 65_535;
+
+/// Fallback for providers that publish no image formula: Anthropic's own 28px
+/// patch maths works out to about width * height / 784 and zai's patch maths
+/// lands close by, so per-pixel 750 keeps the estimate a little high, never low.
+const PIXELS_PER_IMAGE_TOKEN: u64 = 750;
+
+/// One model's published patch rule: the pixel-dimension limit step A applies,
+/// the patch budget step B resizes to (`None` for a model that sets none), and
+/// the tokens one patch bills, exact as a fraction.
+#[derive(Clone, Copy)]
+struct OpenAiPatchRule {
+	max_side: u64,
+	patch_budget: Option<u64>,
+	multiplier_num: u64,
+	multiplier_den: u64,
+}
+
+/// Shorthand for the rows of `openai_patch_rule`.
+const fn patch_rule(max_side: u64, patch_budget: Option<u64>, multiplier: (u64, u64)) -> OpenAiPatchRule {
+	OpenAiPatchRule {
+		max_side,
+		patch_budget,
+		multiplier_num: multiplier.0,
+		multiplier_den: multiplier.1,
+	}
+}
+
+/// How a provider bills an attached image, resolved once per estimate.
+#[derive(Clone, Copy)]
+enum ImageBilling {
+	/// The request builder strips image blocks for this model, so they cost nothing.
+	NotSent,
+	/// OpenAI's tile rule: a base charge plus a rate per 512px tile.
+	OpenAi { base: u64, tile: u64 },
+	/// OpenAI's patch rule, with the limits of the model it prices.
+	OpenAiPatches(OpenAiPatchRule),
+	/// Width * height / 750, a little above Anthropic's own rate: the stand-in
+	/// for every provider without a rule of its own.
+	PixelsPer750,
+}
+
+/// Billing for one message's images. Resolution builds a provider object, so a
+/// message that carries no image skips it — the rule could not apply anyway.
+fn image_billing_for(message: &crate::session::Message, model: Option<&str>) -> ImageBilling {
+	if message.images.as_ref().is_some_and(|images| !images.is_empty()) {
+		image_billing(model)
+	} else {
+		ImageBilling::NotSent
+	}
+}
+
+fn image_billing(model: Option<&str>) -> ImageBilling {
+	// An unresolvable model (unknown provider, unsupported name) is not known to
+	// drop its images, so they are priced with the conservative figure.
+	let Some(model) = model else {
+		return ImageBilling::PixelsPer750;
+	};
+	let Ok((provider, actual_model)) = ProviderFactory::get_provider_for_model(model) else {
+		return ImageBilling::PixelsPer750;
+	};
+	// The same predicate `with_vision` hands the provider, so the estimate counts
+	// exactly the images that survive into the request.
+	if !crate::session::model_utils::provider_supports_vision(provider.as_ref(), &actual_model) {
+		return ImageBilling::NotSent;
+	}
+	if provider.name() != "openai" {
+		// Every other provider, "chatgpt" (OpenAI through a login) included: its
+		// served models are not the ones the published tile table describes.
+		return ImageBilling::PixelsPer750;
+	}
+	match openai_tile_rate(&actual_model) {
+		Some((base, tile)) => ImageBilling::OpenAi { base, tile },
+		None => ImageBilling::OpenAiPatches(openai_patch_rule(&actual_model)),
+	}
+}
+
+/// The published tile rates for the OpenAI models that still bill by tiles
+/// (<https://developers.openai.com/api/docs/guides/images-vision>); octomind
+/// sends no `detail`, so these are the `auto` rates. A dated snapshot
+/// (`gpt-4o-2024-08-06`) lands on its family; every other current model is
+/// patch-based. The deprecated multipliers (gpt-5-nano 1.5, o4-mini 1.72,
+/// gpt-4.1-nano 2.46) stay on the 1.2 patch rate on purpose: they are being
+/// retired, so a table that would outlive them is not worth the branch.
+fn openai_tile_rate(model: &str) -> Option<(u64, u64)> {
+	let model = model.to_ascii_lowercase();
+	if is_model_family(&model, "gpt-4o-mini") {
+		Some((2_833, 5_667))
+	} else if is_model_family(&model, "gpt-4o") || is_model_family(&model, "gpt-4.1") {
+		Some((85, 170))
+	} else if ["gpt-5", "gpt-5.1"]
+		.iter()
+		.any(|family| is_model_family(&model, family))
+	{
+		Some((70, 140))
+	} else if ["o1", "o1-pro", "o3"]
+		.iter()
+		.any(|family| is_model_family(&model, family))
+	{
+		Some((75, 150))
+	} else {
+		None
+	}
+}
+
+/// The published patch rule for every current OpenAI model
+/// (<https://developers.openai.com/api/docs/guides/images-vision>), resolved once
+/// per estimate: the pixel limit `auto` applies, the resizing patch budget that
+/// comes with it, and the per-patch multiplier. Octomind sends no `detail`, so
+/// `auto` is what is priced. A model neither table knows — every deprecated patch
+/// model included — is not shrunk at all, which can only over-count.
+fn openai_patch_rule(model: &str) -> OpenAiPatchRule {
+	let model = model.to_ascii_lowercase();
+	if ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]
+		.iter()
+		.any(|family| is_model_family(&model, family))
+	{
+		// 65,535 px and no budget: the image is kept, and above 30,000 patches the
+		// API rejects the request instead of resizing it.
+		patch_rule(OPENAI_MAX_PIXEL_SIDE, None, OPENAI_PATCH_MULTIPLIER)
+	} else if is_model_family(&model, "gpt-5.5") {
+		// Both limits apply: 6000 px and 10,000 patches.
+		patch_rule(6_000, Some(10_000), OPENAI_PATCH_MULTIPLIER)
+	} else if ["gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano"]
+		.iter()
+		.any(|family| is_model_family(&model, family))
+	{
+		// 2048 px and 2500 patches, as `high` detail would bill.
+		patch_rule(2_048, Some(2_500), OPENAI_PATCH_MULTIPLIER)
+	} else if is_model_family(&model, "gpt-5.2") {
+		// 2048 px and 6144 patches at every detail level.
+		patch_rule(2_048, Some(6_144), OPENAI_PATCH_MULTIPLIER)
+	} else if is_model_family(&model, "gpt-4.1-mini") {
+		// The one current model that bills 1.62 tokens a patch.
+		patch_rule(2_048, Some(6_144), (162, 100))
+	} else {
+		patch_rule(OPENAI_MAX_PIXEL_SIDE, None, OPENAI_PATCH_MULTIPLIER)
+	}
+}
+
+/// Whether `model` is `family` or one of its dated snapshots, without taking a
+/// sibling such as `gpt-5-mini` or `gpt-5.2` for the base `gpt-5` family.
+fn is_model_family(model: &str, family: &str) -> bool {
+	if model == family {
+		return true;
+	}
+	// A dated snapshot appends -YYYY-MM-DD; a variant appends a word.
+	match model.strip_prefix(family).and_then(|rest| rest.strip_prefix('-')) {
+		Some(rest) => rest
+			.split('-')
+			.next()
+			.is_some_and(|year| year.len() == 4 && year.chars().all(|c| c.is_ascii_digit())),
+		None => false,
+	}
+}
+
+/// Scale both sides by one factor so the longer side is at most `limit`, rounding
+/// down, as the providers do before they count anything.
+fn scale_longest_side_to(width: u64, height: u64, limit: u64) -> (u64, u64) {
+	let longest = width.max(height);
+	if longest <= limit {
+		return (width, height);
+	}
+	(width * limit / longest, height * limit / longest)
+}
+
+/// Scale both sides by one factor so the shortest side is at most `limit`, rounding
+/// down; the other side follows.
+fn scale_shortest_side_to(width: u64, height: u64, limit: u64) -> (u64, u64) {
+	let shortest = width.min(height);
+	if shortest <= limit {
+		return (width, height);
+	}
+	(width * limit / shortest, height * limit / shortest)
+}
+
+/// Patches an image of this size spans: 32px squares, a partial one counted whole.
+fn patch_count(width: u64, height: u64) -> u64 {
+	width.div_ceil(OPENAI_PATCH_SIDE) * height.div_ceil(OPENAI_PATCH_SIDE)
+}
+
+/// Steps B and C of OpenAI's patch rule: the shrink factor `sqrt(32^2 * budget /
+/// (width * height))`, adjusted by how far each side's patch count rests below the
+/// floored one, and the integer pixel dimensions it leaves. f64 keeps full
+/// precision until the final floor.
+fn resize_to_patch_budget(width: u64, height: u64, patch_budget: u64) -> (u64, u64) {
+	let side = OPENAI_PATCH_SIDE as f64;
+	let (width_f, height_f) = (width as f64, height as f64);
+	let shrink_factor = (side * side * patch_budget as f64 / (width_f * height_f)).sqrt();
+	let width_patches = width_f * shrink_factor / side;
+	let height_patches = height_f * shrink_factor / side;
+	let adjusted = shrink_factor * (width_patches.floor() / width_patches).min(height_patches.floor() / height_patches);
+	(
+		(width_f * adjusted).floor() as u64,
+		(height_f * adjusted).floor() as u64,
+	)
+}
+
+/// Tokens one attached image adds to the request. Dimensions are the post-resize
+/// size actually sent; an attachment that carries none is priced at the
+/// transmission cap, because a large image counted as free would let the context
+/// grow past the provider's window unnoticed.
+fn image_tokens(image: &ImageAttachment, billing: ImageBilling) -> usize {
+	let (width, height) = image
+		.dimensions
+		.unwrap_or((ImageProcessor::MAX_WIDTH, ImageProcessor::MAX_HEIGHT));
+	let (width, height) = (u64::from(width), u64::from(height));
+	let tokens = match billing {
+		ImageBilling::NotSent => return 0,
+		ImageBilling::OpenAi { base, tile } => {
+			let (width, height) = scale_longest_side_to(width, height, OPENAI_TILE_RESIZE_MAX_SIDE);
+			let (width, height) = scale_shortest_side_to(width, height, OPENAI_TILE_MAX_SHORT_SIDE);
+			base + tile * width.div_ceil(OPENAI_TILE_SIDE) * height.div_ceil(OPENAI_TILE_SIDE)
+		}
+		ImageBilling::OpenAiPatches(rule) => {
+			// Step A: the pixel-dimension limit, then the patches it leaves.
+			let (width, height) = scale_longest_side_to(width, height, rule.max_side);
+			let patches = patch_count(width, height);
+			// Step B: only a model with a budget resizes, and only above it. The
+			// adjustment folds both floored sides back in, so the recount in step C
+			// stays within the budget rather than a few patches over.
+			let (width, height) = match rule.patch_budget {
+				Some(budget) if patches > budget => resize_to_patch_budget(width, height, budget),
+				_ => (width, height),
+			};
+			// Step C: count the patches of the integer dimensions step B left.
+			let patches = patch_count(width, height);
+			// Step D: bill every patch at the model's multiplier, rounded up.
+			(patches * rule.multiplier_num).div_ceil(rule.multiplier_den)
+		}
+		ImageBilling::PixelsPer750 => width * height / PIXELS_PER_IMAGE_TOKEN,
+	};
+	tokens.max(MIN_IMAGE_TOKENS) as usize
+}
+
+fn message_tokens(message: &crate::session::Message, count_thinking: bool, billing: ImageBilling) -> usize {
 	let mut tokens = 0;
 
 	// Per-message overhead (OpenAI formula: 3 tokens for message formatting)
@@ -200,9 +460,9 @@ fn message_tokens(message: &crate::session::Message, count_thinking: bool) -> us
 		tokens += 1;
 	}
 
-	// Count image tokens if present
+	// Count image tokens if present, as the provider bills them
 	if let Some(images) = &message.images {
-		tokens += images.len() * 85;
+		tokens += images.iter().map(|image| image_tokens(image, billing)).sum::<usize>();
 	}
 
 	tokens
@@ -210,20 +470,26 @@ fn message_tokens(message: &crate::session::Message, count_thinking: bool) -> us
 
 // Estimate tokens for multiple messages
 pub fn estimate_session_tokens(messages: &[crate::session::Message]) -> usize {
-	session_tokens(messages, true)
+	session_tokens(messages, true, None)
 }
 
 /// `estimate_session_tokens` as the provider serving `model` receives it.
 pub fn estimate_sent_session_tokens(messages: &[crate::session::Message], model: &str) -> usize {
-	session_tokens(messages, crate::session::model_utils::model_replays_thinking(model))
+	session_tokens(
+		messages,
+		crate::session::model_utils::model_replays_thinking(model),
+		Some(model),
+	)
 }
 
-fn session_tokens(messages: &[crate::session::Message], count_thinking: bool) -> usize {
+fn session_tokens(messages: &[crate::session::Message], count_thinking: bool, model: Option<&str>) -> usize {
 	let mut total = 0;
+	// Resolved once per estimate: provider lookup builds a provider object.
+	let billing = image_billing(model);
 
 	// Count each message
 	for msg in messages {
-		total += message_tokens(msg, count_thinking);
+		total += message_tokens(msg, count_thinking, billing);
 	}
 
 	// Add conversation priming overhead (OpenAI formula: +3 for <|start|>assistant<|message|>)
@@ -240,7 +506,7 @@ pub fn estimate_full_context_tokens(
 	messages: &[crate::session::Message],
 	tools: Option<&[crate::mcp::McpFunction]>,
 ) -> usize {
-	full_context_tokens(messages, tools, true)
+	full_context_tokens(messages, tools, true, None)
 }
 
 /// `estimate_full_context_tokens` as the provider serving `model` receives it —
@@ -254,6 +520,7 @@ pub fn estimate_sent_full_context_tokens(
 		messages,
 		tools,
 		crate::session::model_utils::model_replays_thinking(model),
+		Some(model),
 	)
 }
 
@@ -284,9 +551,10 @@ fn full_context_tokens(
 	messages: &[crate::session::Message],
 	tools: Option<&[crate::mcp::McpFunction]>,
 	count_thinking: bool,
+	model: Option<&str>,
 ) -> usize {
 	// Start with session tokens (includes all messages including system message)
-	let mut total = session_tokens(messages, count_thinking);
+	let mut total = session_tokens(messages, count_thinking, model);
 
 	// Add tool definition tokens if present
 	if let Some(tool_list) = tools {

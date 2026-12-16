@@ -263,6 +263,9 @@ pub enum CommandOutput {
 		command: String,
 		text: String,
 		data: serde_json::Value,
+		/// `view` is what the plugin asked to be drawn, when it sent one.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		view: Option<crate::plugins::protocol::View>,
 	},
 	Share {
 		id: String,
@@ -448,6 +451,7 @@ async fn run_plugin_command(session: &mut ChatSession, command: &str, input: &st
 				command: command.to_string(),
 				text,
 				data,
+				view: answer.view,
 			}
 		}
 		None => CommandOutput::Error {
@@ -516,7 +520,7 @@ pub async fn process_command(
 		LIST_COMMAND => list::handle_list(session, config, params),
 		MODEL_COMMAND => model::handle_model(session, params),
 		EFFORT_COMMAND => effort::handle_effort(session, config, params),
-		NEW_COMMAND => new::handle_new(session, params),
+		NEW_COMMAND => new::handle_new(session, params).await,
 		MCP_COMMAND => mcp::handle_mcp(config, &current_role, params).await,
 		RUN_COMMAND => run::handle_run(session, config, &current_role, params, operation_cancelled).await,
 
@@ -538,7 +542,7 @@ pub async fn process_command(
 		ANALYZE_COMMAND => analyze::handle_analyze(session).await,
 		USAGE_COMMAND => usage::handle_usage().await,
 		LOGIN_COMMAND => login::handle_login().await,
-		RENAME_COMMAND => rename::handle_rename(session, params),
+		RENAME_COMMAND => rename::handle_rename(session, params).await,
 		_ => {
 			// Unknown command - treat as user input instead of showing error
 			Ok(CommandResult::TreatAsUserInput)

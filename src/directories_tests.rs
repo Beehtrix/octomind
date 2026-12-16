@@ -17,7 +17,7 @@ use super::*;
 #[test]
 #[serial_test::serial]
 fn test_get_octomind_data_dir() {
-	let result = get_octomind_data_dir();
+	let result = resolve_octomind_data_dir();
 	assert!(result.is_ok());
 
 	let path = result.unwrap();
@@ -32,9 +32,9 @@ fn test_get_octomind_data_dir() {
 fn test_empty_octomind_data_dir_falls_back_to_default() {
 	let previous = std::env::var_os("OCTOMIND_DATA_DIR");
 	std::env::remove_var("OCTOMIND_DATA_DIR");
-	let default = get_octomind_data_dir();
+	let default = resolve_octomind_data_dir();
 	std::env::set_var("OCTOMIND_DATA_DIR", "");
-	let empty = get_octomind_data_dir();
+	let empty = resolve_octomind_data_dir();
 	match previous {
 		Some(v) => std::env::set_var("OCTOMIND_DATA_DIR", v),
 		None => std::env::remove_var("OCTOMIND_DATA_DIR"),
@@ -91,4 +91,15 @@ fn test_session_socket_path_fits_sun_path() {
 	// Deterministic for the same name, distinct for names sharing the head.
 	assert_eq!(long, session_socket_path(&long_name).unwrap());
 	assert_ne!(long, session_socket_path(&format!("{long_name}y")).unwrap());
+}
+
+#[test]
+fn test_expand_tilde() {
+	let home = dirs::home_dir().expect("home dir in test env");
+	assert_eq!(expand_tilde("~/x", Some(&home)), home.join("x"));
+	assert_eq!(expand_tilde("~", Some(&home)), home);
+	assert_eq!(expand_tilde("/abs/path", Some(&home)), PathBuf::from("/abs/path"));
+	assert_eq!(expand_tilde("rel/path", Some(&home)), PathBuf::from("rel/path"));
+	assert_eq!(expand_tilde("~/x", None), PathBuf::from("~/x"));
+	assert_eq!(expand_tilde("~", None), PathBuf::from("~"));
 }

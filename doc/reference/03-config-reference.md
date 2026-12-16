@@ -67,7 +67,7 @@ octomind config --validate
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `version` | u32 | `36` | Config version. Do not modify. Used for automatic upgrades. |
+| `version` | u32 | `37` | Config version. Do not modify. Used for automatic upgrades. |
 | `log_level` | string | `"info"` | Logging verbosity: `"none"`, `"info"`, `"debug"` |
 | `default` | string | `"assistant"` | Default agent for bare `run`, `acp`, and `server`. See note below. |
 | `sandbox` | bool | `false` | Restrict writes for `run`, `acp`, and `server`; those commands also accept `--sandbox`. |
@@ -77,7 +77,7 @@ octomind config --validate
 > **About the `default` value:** `"assistant"` is a **tap agent** shipped by the built-in default tap `muvon/tap` (which resolves to the GitHub repo `github.com/muvon/octomind-tap`) — *not* a role defined in this config file. It is the global assistant. A name resolves against your local `[[roles]]` first, so a local role with the same name as a tap agent takes priority; otherwise it starts the tap agent of that name. The value is a tag: `<namespace>` for the base agent of a namespace, or `<namespace>:<variant>` for a variant from a private tap; `<namespace>:default` is the base agent.
 
 ```toml
-version = 36
+version = 37
 log_level = "info"
 default = "assistant"
 sandbox = false
@@ -298,6 +298,8 @@ Global MCP (Model Context Protocol) configuration.
 |-------|------|---------|-------------|
 | `allowed_tools` | string[] | `[]` | Global tool filter; role merging replaces it with that role’s `allowed_tools`, including an empty list. |
 | `code_mode` | bool | `true` | On: external MCP tools (stdio/http) are not sent to the model as tool definitions; the builtin `code` tool lists them by signature and the model calls them from scripts, in every session whatever the role grants. Off: every tool is sent as a tool definition and there is no `code` tool. |
+| `async_yield_seconds` | integer | `0` | How many seconds a call to an MCP server, a project tool or `code` may run before its round is answered without it. The call goes on as a job of the session and its result reaches the model when it ends. `0` = off: a call holds its turn until it returns. See [Long-running tool calls](../usage/07-mcp-tools.md#long-running-tool-calls). |
+| `async_max_wait_seconds` | integer | `600` | The longest one `wait` call holds for a running call's result, in seconds (1 to 86400). Read only when `async_yield_seconds` is not `0`. |
 
 ### `[[mcp.servers]]`
 
@@ -438,7 +440,7 @@ The template ships only the `reduce` command shown above. Run it inside an exist
 |-------|------|---------|-------------|
 | `name` | string | required | Command name, typed after `/run` |
 | `description` | string | required | Human-readable description (used in help, MCP) |
-| `command` | string | required | ACP command to execute: `"octomind acp <role_name>"` |
+| `command` | string | required | ACP command to execute: `"octomind acp <role_name>"` (served inside the session's process), or another program that speaks ACP on stdio (started as a child process) |
 | `workdir` | string | `"."` | Working directory (relative to session workdir). The only optional field. |
 | `input_mode` | string | **required** | How input is fed: `"last"`, `"all"`, `"summary"` |
 | `output_mode` | string | **required** | How output affects session: `"none"`, `"append"`, `"replace"`, `"last"`, `"restart"` |
@@ -540,6 +542,7 @@ Automatic context compression system.
 | `knowledge_retention` | usize | `25` | Max critical knowledge entries retained across compressions |
 | `analysis_findings_max_tokens` | usize | `6000` | Hard token budget for retained analysis findings; `0` disables retention |
 | `threshold` | usize | `120000` | Baseline automatic compression trigger in tokens; `0` disables automatic checks, while `/done` can still force compression |
+| `plan` | bool | `true` | After a plugin confirms a task complete and another plan task remains, consider one early fold under the normal cost and safety checks |
 
 The automatic trigger adapts within a long turn: successive folds raise the baseline geometrically, capped under the
 usable ceiling; a real user turn resets it. Compression may therefore wait beyond `threshold`.
@@ -597,6 +600,7 @@ Model used for compression decisions and summary generation.
 knowledge_retention = 25
 analysis_findings_max_tokens = 6000
 threshold = 120000
+plan = true
 
 [compression.model]
 name = "octohub:auto"

@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use super::*;
-use crate::session::chat::test_support::EnvGuard;
-use crate::websocket::{
+use crate::directories::test_support::SharedDataDir;
+use crate::protocol::{
 	AssistantPayload, CostPayload, McpNotificationPayload, ThinkingPayload, ToolResultPayload, ToolUsePayload,
 };
+use crate::session::chat::test_support::EnvGuard;
 use agent_client_protocol::v1::schema::{
 	AudioContent, ClientCapabilities, ElicitationAcceptAction, ElicitationContentValue, ElicitationFormCapabilities,
 	ElicitationMode, ElicitationScope, ElicitationUrlCapabilities, EmbeddedResource, ImageContent, McpServerHttp,
@@ -102,7 +103,7 @@ fn edit_call_reports_kind_file_and_diff() {
 
 	let call = tool_call(
 		"acpTestsEditor",
-		serde_json::json!({"command": "str_replace", "path": "src/lib.rs", "old_text": "old", "new_text": "new"}),
+		serde_json::json!({"command": "str_replace", "path": "src/lib.rs", "old_str": "old", "new_str": "new"}),
 		NO_WORKDIR_SESSION,
 	);
 
@@ -120,8 +121,8 @@ fn edit_list_reports_one_diff_per_item() {
 		serde_json::json!({
 			"path": "a.rs",
 			"edits": [
-				{"old_text": "1", "new_text": "2"},
-				{"path": "b.rs", "old_text": "3", "new_text": ""}
+				{"old_str": "1", "new_str": "2"},
+				{"path": "b.rs", "old_str": "3", "new_str": ""}
 			]
 		}),
 		NO_WORKDIR_SESSION,
@@ -142,9 +143,9 @@ fn edit_list_without_top_level_path_reports_locations_and_diffs() {
 		"acpTestsItemPathEditor",
 		serde_json::json!({
 			"edits": [
-				{"path": "a.rs", "old_text": "x", "new_text": "y"},
-				{"path": "a.rs", "old_text": "1", "new_text": "2"},
-				{"path": "b.rs", "old_text": "3", "new_text": ""}
+				{"path": "a.rs", "old_str": "x", "new_str": "y"},
+				{"path": "a.rs", "old_str": "1", "new_str": "2"},
+				{"path": "b.rs", "old_str": "3", "new_str": ""}
 			]
 		}),
 		NO_WORKDIR_SESSION,
@@ -205,7 +206,7 @@ fn write_capable_call_that_names_no_file_is_not_an_edit() {
 
 	let call = tool_call(
 		"acpTestsSender",
-		serde_json::json!({"message": "hi", "old_text": "a", "new_text": "b"}),
+		serde_json::json!({"message": "hi", "old_str": "a", "new_str": "b"}),
 		NO_WORKDIR_SESSION,
 	);
 	assert_eq!(call.kind, ToolKind::Other);
@@ -231,8 +232,8 @@ fn relative_paths_resolve_against_the_session_workdir() {
 		"acpTestsWorkdirEditor",
 		serde_json::json!({
 			"path": "src/lib.rs",
-			"old_text": "old",
-			"new_text": "new",
+			"old_str": "old",
+			"new_str": "new",
 			"files": [elsewhere.to_str().expect("temp dir is UTF-8")]
 		}),
 		&session_id,
@@ -304,7 +305,7 @@ async fn graceful_shutdown_waits_for_pending_work_in_every_session() {
 		})
 		.await;
 	}
-	crate::session::shell_jobs::register_for_session(
+	crate::session::background_jobs::register_for_session(
 		&busy_session,
 		"test-mcp",
 		"job://coverage",
@@ -320,7 +321,7 @@ async fn graceful_shutdown_waits_for_pending_work_in_every_session() {
 		"one busy session must hold ACP open"
 	);
 
-	assert!(crate::session::shell_jobs::complete_for_session(
+	assert!(crate::session::background_jobs::complete_for_session(
 		&busy_session,
 		"job://coverage",
 		"status: exited with code 0"
@@ -552,6 +553,7 @@ fn new_session_args_consume_one_shot_overrides_once() {
 		resume: Some("old".to_string()),
 		resume_recent: true,
 		model: Some("openai:gpt-5".to_string()),
+		reasoning_effort: Some(crate::config::ReasoningEffortConfig::High),
 		startup_error: None,
 		mode: Default::default(),
 	});
@@ -561,15 +563,20 @@ fn new_session_args_consume_one_shot_overrides_once() {
 	assert_eq!(first.resume.as_deref(), Some("old"));
 	assert!(first.resume_recent);
 	assert_eq!(first.model.as_deref(), Some("openai:gpt-5"));
+	assert_eq!(first.reasoning_effort, Some(crate::config::ReasoningEffortConfig::High));
 	assert_eq!(first.role, "assistant");
 	assert_eq!(first.mode, "websocket");
 
-	// The one-shot values are consumed; model persists for every session.
+	// The one-shot values are consumed; model and effort persist for every session.
 	let second = agent.build_new_session_args();
 	assert_eq!(second.name, None);
 	assert_eq!(second.resume, None);
 	assert!(!second.resume_recent);
 	assert_eq!(second.model.as_deref(), Some("openai:gpt-5"));
+	assert_eq!(
+		second.reasoning_effort,
+		Some(crate::config::ReasoningEffortConfig::High)
+	);
 }
 
 #[test]
@@ -912,7 +919,7 @@ async fn authenticate_rejects_an_unknown_method() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn signed_out_sessions_open_but_model_prompts_ask_to_sign_in() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _lock = ENV_LOCK.lock().await;
 	let _env = EnvGuard::new(&[crate::account::HUB_KEY_ENV, crate::account::HUB_URL_ENV]);
 	std::env::remove_var(crate::account::HUB_KEY_ENV);
@@ -1081,31 +1088,6 @@ use crate::session::chat::test_support::{final_response, spawn_stub_with_status,
 use crate::session::context;
 use crate::session::inbox::{push_inbox_message_for_session, InboxMessage, InboxSource};
 
-/// Points OCTOMIND_DATA_DIR at a unique temp dir and restores the previous
-/// value on drop. Session storage and the evolution registry live under it.
-struct TestDataDirGuard {
-	previous: Option<String>,
-	_dir: tempfile::TempDir,
-}
-
-impl TestDataDirGuard {
-	fn new() -> Self {
-		let dir = tempfile::tempdir().expect("tempdir");
-		let previous = std::env::var("OCTOMIND_DATA_DIR").ok();
-		std::env::set_var("OCTOMIND_DATA_DIR", dir.path());
-		Self { previous, _dir: dir }
-	}
-}
-
-impl Drop for TestDataDirGuard {
-	fn drop(&mut self) {
-		match &self.previous {
-			Some(value) => std::env::set_var("OCTOMIND_DATA_DIR", value),
-			None => std::env::remove_var("OCTOMIND_DATA_DIR"),
-		}
-	}
-}
-
 /// Holds ENV_LOCK and points OLLAMA_API_URL at a scripted stub for the
 /// duration of the test. Serial tests only — the env var is process-global.
 struct StubEnv {
@@ -1245,12 +1227,14 @@ fn xml_summary_body() -> String {
 /// Inserts a memory-only session and initializes its session-scoped services.
 async fn install_session(agent: &Rc<OctomindAgent>, session_id: &str, mut session: ChatSession) {
 	session.session.info.name = session_id.to_owned();
+	session.role.clone_from(&agent.role);
+	session.session.info.role.clone_from(&agent.role);
 	agent
 		.sessions
 		.borrow_mut()
 		.insert(session_id.to_string(), (session, std::env::current_dir().expect("cwd")));
 	context::with_session_id(session_id.to_string(), async {
-		context::init_session_services("assistant", Default::default());
+		context::init_session_services(&agent.role, Default::default());
 	})
 	.await;
 }
@@ -1299,7 +1283,7 @@ fn injected_servers_are_added_to_the_role_entry_server_refs() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn new_session_creates_and_registers_a_session_with_cancellation() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let agent = acp_agent();
 	let cwd = std::env::current_dir().expect("cwd");
 
@@ -1329,7 +1313,7 @@ async fn new_session_creates_and_registers_a_session_with_cancellation() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn prompt_runs_a_full_turn_against_the_scripted_provider() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _env = StubEnv::new(vec![final_response("ACP-TURN-OK")]).await;
 	let agent = acp_agent();
 	let cwd = std::env::current_dir().expect("cwd");
@@ -1362,8 +1346,58 @@ async fn prompt_runs_a_full_turn_against_the_scripted_provider() {
 
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
+async fn prompt_activates_a_skill_whose_rule_matches_the_prompt() {
+	let _data = SharedDataDir::new();
+	let _env = StubEnv::new(vec![final_response("SKILL-TURN-OK")]).await;
+	let agent = acp_agent();
+	let workdir = tempfile::tempdir().expect("workdir");
+	let skill_dir = workdir.path().join(".agents").join("skills").join("acp-prompt-skill");
+	std::fs::create_dir_all(&skill_dir).expect("skill dir");
+	std::fs::write(
+		skill_dir.join("SKILL.md"),
+		"---\nname: acp-prompt-skill\ndescription: ACP prompt rule fixture\ndomains: *\nrules:\n  - content(frobnicate)\n---\n\nACP-PROMPT-SKILL-BODY\n",
+	)
+	.expect("write SKILL.md");
+
+	let local = tokio::task::LocalSet::new();
+	local
+		.run_until(async {
+			let new = agent
+				.new_session(NewSessionRequest::new(workdir.path()))
+				.await
+				.expect("new session");
+			let session_id = new.session_id.to_string();
+
+			// A `tap` child receives its brief as an ACP prompt, so the rule must fire here.
+			agent
+				.prompt(PromptRequest::new(
+					session_id.clone(),
+					vec!["please frobnicate the widget".into()],
+				))
+				.await
+				.expect("prompt completes");
+
+			let sessions = agent.sessions.borrow();
+			let (session, _) = sessions.get(session_id.as_str()).expect("session returned to the map");
+			assert!(
+				session
+					.session
+					.messages
+					.iter()
+					.any(|m| m.role == "user" && m.content.contains("ACP-PROMPT-SKILL-BODY")),
+				"the matching skill is injected before the turn: {:?}",
+				session.session.messages
+			);
+			drop(sessions);
+			context::cleanup_session(&session_id);
+		})
+		.await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
 async fn prompt_stores_every_acp_image_and_video_on_the_user_message() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _env = StubEnv::new(vec![final_response("MEDIA-OK")]).await;
 	let agent = acp_agent();
 	let mut session = ChatSession::for_tests(vec![msg("system", "You are a helpful assistant.")]);
@@ -1396,7 +1430,7 @@ async fn prompt_stores_every_acp_image_and_video_on_the_user_message() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn prompt_reports_request_spending_stop_in_response_meta() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _env = StubEnv::new(vec![crate::session::chat::test_support::tool_call_response(
 		"no_such_tool_zzz",
 		serde_json::json!({}),
@@ -1433,7 +1467,7 @@ async fn prompt_reports_request_spending_stop_in_response_meta() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn prompt_streams_tool_lifecycle_updates() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _env = StubEnv::new(vec![
 		crate::session::chat::test_support::tool_call_response("no_such_tool_zzz", serde_json::json!({})),
 		final_response("TOOL-DONE"),
@@ -1472,7 +1506,7 @@ async fn prompt_streams_tool_lifecycle_updates() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn prompt_done_with_instructions_compression_then_turn() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _env = StubEnv::new(vec![final_response("AFTER-DONE")]).await;
 	let agent = acp_agent();
 	let cwd = std::env::current_dir().expect("cwd");
@@ -1513,7 +1547,7 @@ async fn prompt_done_with_instructions_compression_then_turn() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn prompt_done_compresses_a_loaded_session() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _env = StubEnv::new(vec![
 		final_response(&xml_summary_body()),
 		final_response(&xml_summary_body()),
@@ -1559,7 +1593,7 @@ async fn prompt_done_compresses_a_loaded_session() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn prompt_slash_help_is_handled_without_a_model_call() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let agent = acp_agent();
 
 	let local = tokio::task::LocalSet::new();
@@ -1586,7 +1620,7 @@ async fn prompt_slash_help_is_handled_without_a_model_call() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn prompt_slash_exit_ends_the_turn() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let agent = acp_agent();
 
 	let local = tokio::task::LocalSet::new();
@@ -1610,7 +1644,7 @@ async fn prompt_slash_exit_ends_the_turn() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn prompt_unknown_slash_command_is_answered_not_forwarded() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let agent = acp_agent();
 
 	let local = tokio::task::LocalSet::new();
@@ -1637,7 +1671,7 @@ async fn prompt_unknown_slash_command_is_answered_not_forwarded() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn load_session_resumes_a_saved_session() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _env = StubEnv::new(vec![final_response("SAVE-ME")]).await;
 	let agent = acp_agent();
 	let cwd = std::env::current_dir().expect("cwd");
@@ -1674,7 +1708,7 @@ async fn load_session_resumes_a_saved_session() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn cancel_during_a_prompt_returns_a_cancelled_stop_reason() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	// Reuse the same scoped environment owner as the other provider tests.
 	let environment = StubEnv {
 		_guard: ENV_LOCK.lock().await,
@@ -1736,7 +1770,7 @@ async fn cancel_during_idle_compaction_returns_a_cancelled_stop_reason() {
 	const CACHE_LIFETIME_SECS: u64 = 300;
 	const NEW_REQUEST: &str = "now please ship the release";
 
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let environment = StubEnv {
 		_guard: ENV_LOCK.lock().await,
 	};
@@ -1816,7 +1850,7 @@ async fn cancel_during_idle_compaction_returns_a_cancelled_stop_reason() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn prompt_api_failure_maps_to_an_internal_error() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let failures: Vec<(u16, serde_json::Value)> = (0..6)
 		.map(|_| (500u16, serde_json::json!({"error": {"message": "boom"}})))
 		.collect();
@@ -1846,10 +1880,75 @@ async fn prompt_api_failure_maps_to_an_internal_error() {
 		.await;
 }
 
+/// An injected message waiting when a user prompt arrives runs its own turn
+/// first, is streamed as a user chunk, and leaves the user's prompt last.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn a_pre_user_inbox_turn_runs_before_the_user_prompt() {
+	let _data = SharedDataDir::new();
+	let _env = StubEnv::new(vec![final_response("INBOX-TURN-OK"), final_response("USER-TURN-OK")]).await;
+	let agent = acp_agent();
+	tokio::task::LocalSet::new()
+		.run_until(async {
+			let session_id = "acp-pre-user-inbox";
+			let mut session = ChatSession::for_tests(Vec::new());
+			session.model = "ollama:fake-model".into();
+			install_session(&agent, session_id, session).await;
+			push_inbox_message_for_session(
+				session_id,
+				InboxMessage {
+					source: InboxSource::Inject,
+					content: "background work".into(),
+				},
+			);
+
+			let response = agent
+				.prompt(PromptRequest::new(session_id, vec!["hello".into()]))
+				.await
+				.expect("user prompt");
+			assert!(matches!(response.stop_reason, StopReason::EndTurn));
+			assert!(!inbox_has_messages(session_id).await, "the queued message was consumed");
+
+			let sessions = agent.sessions.borrow();
+			let (session, _) = sessions.get(session_id).expect("session returned to the map");
+			let users: Vec<&str> = session
+				.session
+				.messages
+				.iter()
+				.filter(|message| message.role == "user")
+				.map(|message| message.content.as_str())
+				.collect();
+			assert!(
+				users.iter().any(|content| content.contains("background work")),
+				"the injected message became a user turn: {users:?}"
+			);
+			let assistants: Vec<&str> = session
+				.session
+				.messages
+				.iter()
+				.filter(|message| message.role == "assistant")
+				.map(|message| message.content.as_str())
+				.collect();
+			assert!(
+				assistants.iter().any(|content| content.contains("INBOX-TURN-OK")),
+				"the injected message got its own API turn: {assistants:?}"
+			);
+			assert!(
+				assistants
+					.last()
+					.is_some_and(|content| content.contains("USER-TURN-OK")),
+				"the user prompt answered last: {assistants:?}"
+			);
+			drop(sessions);
+			context::cleanup_session(&session_id.to_string());
+		})
+		.await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn pre_user_drain_leaves_monitor_output_queued() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _env = StubEnv::new(vec![final_response("USER-FIRST")]).await;
 	let agent = acp_agent();
 	tokio::task::LocalSet::new()
@@ -1894,7 +1993,7 @@ async fn pre_user_drain_leaves_monitor_output_queued() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn acp_monitor_processes_inbox_messages_end_to_end() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _env = StubEnv::new(vec![final_response("ACP-MON-DONE")]).await;
 	let agent = acp_agent();
 	let cwd = std::env::current_dir().expect("cwd");
@@ -1944,7 +2043,7 @@ async fn acp_monitor_processes_inbox_messages_end_to_end() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn acp_monitor_breaks_when_the_session_is_removed_mid_drain() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let agent = acp_agent();
 	let cwd = std::env::current_dir().expect("cwd");
 
@@ -1987,7 +2086,7 @@ async fn acp_monitor_breaks_when_the_session_is_removed_mid_drain() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn acp_monitor_breaks_when_the_inbox_is_emptied_by_another_consumer() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let agent = acp_agent();
 	let cwd = std::env::current_dir().expect("cwd");
 
@@ -2033,7 +2132,7 @@ async fn acp_monitor_breaks_when_the_inbox_is_emptied_by_another_consumer() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn acp_monitor_exits_when_the_session_inbox_is_destroyed() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let agent = acp_agent();
 	let cwd = std::env::current_dir().expect("cwd");
 
@@ -2078,7 +2177,7 @@ async fn acp_monitor_exits_when_the_session_inbox_is_destroyed() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn run_actor_dispatches_session_lifecycle_commands() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let agent = acp_agent();
 	let (tx, rx) = mpsc::unbounded_channel();
 
@@ -2318,6 +2417,23 @@ fn elicitation_without_client_capability_has_no_answerer() {
 	assert!(!support.url);
 }
 
+/// A question that arrives on the stream while no client is bound is answered
+/// here (as a decline) instead of being forwarded as a session update.
+#[test]
+fn an_elicitation_with_no_client_connection_is_answered_not_forwarded() {
+	let frame = ServerMessage::Elicitation(crate::protocol::ElicitationPayload {
+		session_id: "acpElicitNoConn".to_string(),
+		id: "q-1".to_string(),
+		server: "octofs".to_string(),
+		tool_id: None,
+		params: form_params(),
+	});
+	assert!(
+		intercept_elicitation(frame, None, full_support()).is_none(),
+		"nobody can answer, so the frame stops here instead of reaching the client"
+	);
+}
+
 #[tokio::test]
 async fn initialize_keeps_the_client_elicitation_capability() {
 	let agent = agent_with(Default::default());
@@ -2362,7 +2478,7 @@ fn register_keepalive(agent: &OctomindAgent, session_id: &str, session: &ChatSes
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn finish_keepalives_drains_handles_keeps_sessions_and_records_no_wait() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let agent = Rc::new(OctomindAgent::new(
 		keepalive_config(),
 		"assistant".to_string(),
@@ -2396,7 +2512,7 @@ async fn finish_keepalives_drains_handles_keeps_sessions_and_records_no_wait() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn finish_keepalives_drops_a_handle_whose_session_is_gone() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let agent = Rc::new(OctomindAgent::new(
 		keepalive_config(),
 		"assistant".to_string(),
@@ -2430,7 +2546,7 @@ async fn the_end_of_the_connection_sends_session_end_once_per_session_and_keeps_
 	use crate::plugins::protocol::event;
 	use crate::plugins::test_support::{connect_stub, StubPlugin};
 
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let agent = Rc::new(OctomindAgent::new(
 		keepalive_config(),
 		"assistant".to_string(),
@@ -2455,7 +2571,7 @@ async fn the_end_of_the_connection_sends_session_end_once_per_session_and_keeps_
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn prompt_registers_no_keepalive_without_a_provider_policy() {
-	let _data = TestDataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _env = StubEnv::new(vec![final_response("NO-KEEPALIVE")]).await;
 	let agent = acp_agent();
 	// Keepalive is on, so only the provider gate (ollama has no policy) can refuse.

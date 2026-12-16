@@ -322,7 +322,7 @@ async fn monitor_stop_cancels_a_running_monitor() {
 
 		// Wait until the monitor is registered, then stop it.
 		let running = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-			while !has_running_monitors() {
+			while !has_deadline_monitors() {
 				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 			}
 		})
@@ -340,7 +340,7 @@ async fn monitor_stop_cancels_a_running_monitor() {
 		);
 
 		let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-			while has_running_monitors() {
+			while has_deadline_monitors() {
 				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 			}
 		})
@@ -359,9 +359,15 @@ async fn monitor_lists_and_stops_a_background_task() {
 	crate::session::context::with_session_id(sid.clone(), async {
 		init_for_session();
 		let key = "job1-2".to_string();
-		let (stop, claim) =
-			crate::session::shell_jobs::register_task_for_session(&sid, "octofs", &key, "shell: cargo test");
-		crate::session::shell_jobs::set_status_for_claim(
+		let (stop, claim) = crate::session::background_jobs::register_async_call_for_session(
+			&sid,
+			"octofs",
+			&key,
+			"shell: cargo test",
+			"shell",
+			"toolu_1",
+		);
+		crate::session::background_jobs::set_status_for_claim(
 			&sid,
 			&key,
 			claim,
@@ -384,7 +390,7 @@ async fn monitor_lists_and_stops_a_background_task() {
 		assert!(listing.ends_with(BACKGROUND_TASKS_NOTE), "{listing}");
 
 		// A status that only repeats the label says nothing new.
-		crate::session::shell_jobs::set_status_for_claim(&sid, &key, claim, "shell: cargo test");
+		crate::session::background_jobs::set_status_for_claim(&sid, &key, claim, "shell: cargo test");
 		let listing = text_of(
 			&execute_monitor_tool(&monitor_call(serde_json::json!({"action": "list"})))
 				.await
@@ -407,7 +413,7 @@ async fn monitor_lists_and_stops_a_background_task() {
 			.await
 			.expect("dispatch");
 		assert!(is_err(&missing));
-		crate::session::shell_jobs::clear_for_session(&sid);
+		crate::session::background_jobs::clear_for_session(&sid);
 	})
 	.await;
 	crate::session::context::cleanup_session(&sid);
@@ -435,7 +441,7 @@ async fn monitor_timeout_kills_the_command_and_reports_it() {
 			"got: {}",
 			message.content
 		);
-		assert!(!has_running_monitors(), "timed-out monitor must be removed");
+		assert!(!has_deadline_monitors(), "timed-out monitor must be removed");
 	})
 	.await;
 	crate::session::context::cleanup_session(&sid);
@@ -475,7 +481,7 @@ async fn monitor_successful_exit_delivers_one_terminal_batch() {
 			crate::session::inbox::try_pop_inbox_message().is_none(),
 			"the silent tick must not deliver a batch"
 		);
-		assert!(!has_running_monitors());
+		assert!(!has_deadline_monitors());
 	})
 	.await;
 	crate::session::context::cleanup_session(&sid);
@@ -533,6 +539,32 @@ async fn monitor_start_rejects_workdir_that_is_a_file() {
 			"got: {}",
 			text_of(&result)
 		);
+	})
+	.await;
+	crate::session::context::cleanup_session(&sid);
+}
+
+/// A persistent monitor never ends on its own, so a headless run (a `tap` child,
+/// a piped run) must not wait for it: the run would stay open with its reply
+/// undelivered until someone killed it.
+#[cfg(unix)]
+#[tokio::test]
+async fn persistent_monitor_does_not_hold_a_headless_run_open() {
+	let sid = format!("monitor-persistent-{}", uuid::Uuid::new_v4());
+	crate::session::context::with_session_id(sid.clone(), async {
+		crate::session::inbox::init_inbox_for_session();
+		init_for_session();
+
+		let result = execute_monitor_tool(&monitor_call(
+			serde_json::json!({"action": "start", "command": "sleep 30", "persistent": true}),
+		))
+		.await
+		.expect("dispatch");
+		assert!(!is_err(&result), "start failed: {}", text_of(&result));
+
+		assert_eq!(running_monitor_count(&sid), 1);
+		assert!(!has_deadline_monitors());
+		assert!(!crate::session::has_pending_async_work());
 	})
 	.await;
 	crate::session::context::cleanup_session(&sid);

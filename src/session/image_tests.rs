@@ -94,13 +94,13 @@ async fn test_known_non_vision_model_refuses_image_attach_with_model_name() {
 	let tmp = tempfile::tempdir().expect("tempdir");
 	let png = write_test_image(tmp.path(), "known-text-only.png");
 	let mut session = crate::session::chat::session::ChatSession::for_tests(Vec::new());
-	session.model = "openai:gpt-3.5-turbo".to_string();
+	session.model = "deepseek:deepseek-v4-pro".to_string();
 
 	let error = session
 		.attach_image_from_path(png.to_str().expect("utf-8 path"))
 		.await
 		.expect_err("known text-only model must refuse image");
-	assert!(error.to_string().contains("openai:gpt-3.5-turbo"));
+	assert!(error.to_string().contains("deepseek:deepseek-v4-pro"));
 	assert!(error.to_string().contains("does not support vision"));
 	assert!(!session.has_pending_image());
 }
@@ -122,12 +122,12 @@ async fn test_unknown_proxy_model_still_attaches_image() {
 #[test]
 fn test_known_non_video_model_refuses_video_attach_with_model_name() {
 	let mut session = crate::session::chat::session::ChatSession::for_tests(Vec::new());
-	session.model = "openai:gpt-3.5-turbo".to_string();
+	session.model = "deepseek:deepseek-v4-pro".to_string();
 
 	let error = session
 		.ensure_model_supports_video()
 		.expect_err("known non-video model must refuse video");
-	assert!(error.to_string().contains("openai:gpt-3.5-turbo"));
+	assert!(error.to_string().contains("deepseek:deepseek-v4-pro"));
 	assert!(error.to_string().contains("does not support video"));
 }
 
@@ -233,6 +233,7 @@ fn test_format_to_media_type_rejects_unsupported() {
 	assert!(ImageProcessor::media_type_to_format("image/gif").is_ok());
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn test_convert_clipboard_image_encodes_png() {
 	// 2x2 RGBA clipboard buffer
@@ -335,6 +336,21 @@ fn test_shrink_for_preview_resizes_large_images_only() {
 		.expect("valid b64");
 	let img = image::load_from_memory(&bytes).expect("valid image");
 	assert!(img.width() <= 320 && img.height() <= 320);
+}
+
+#[test]
+fn test_dimensions_from_bytes_reads_the_header() {
+	// A real 4x4 PNG: the helper reports the encoded size, not a decode.
+	let img = image::RgbImage::from_fn(4, 4, |_, _| image::Rgb([0, 0, 0]));
+	let mut png = std::io::Cursor::new(Vec::new());
+	DynamicImage::ImageRgb8(img)
+		.write_to(&mut png, ImageFormat::Png)
+		.expect("encode png");
+	assert_eq!(dimensions_from_bytes(png.get_ref()), Some((4, 4)));
+
+	// Bytes whose format cannot be sniffed keep the caller on the cap path.
+	assert_eq!(dimensions_from_bytes(b"not an image"), None);
+	assert_eq!(dimensions_from_bytes(&[]), None);
 }
 
 #[test]

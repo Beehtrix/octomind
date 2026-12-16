@@ -18,6 +18,7 @@
 //! switch persisted to a real session file.
 
 use super::*;
+use crate::directories::test_support::SharedDataDir;
 use serial_test::serial;
 
 fn template_config() -> Config {
@@ -26,29 +27,6 @@ fn template_config() -> Config {
 			.expect("parse default config template");
 	config.build_role_map();
 	config
-}
-
-struct TestDataDir {
-	previous: Option<std::ffi::OsString>,
-	_dir: tempfile::TempDir,
-}
-
-impl TestDataDir {
-	fn new() -> Self {
-		let dir = tempfile::tempdir().expect("temporary data dir");
-		let previous = std::env::var_os("OCTOMIND_DATA_DIR");
-		std::env::set_var("OCTOMIND_DATA_DIR", dir.path());
-		Self { previous, _dir: dir }
-	}
-}
-
-impl Drop for TestDataDir {
-	fn drop(&mut self) {
-		match self.previous.take() {
-			Some(value) => std::env::set_var("OCTOMIND_DATA_DIR", value),
-			None => std::env::remove_var("OCTOMIND_DATA_DIR"),
-		}
-	}
 }
 
 /// Run one `/role` invocation and return its typed output.
@@ -96,7 +74,7 @@ async fn test_invalid_plain_role_is_rejected_up_front() {
 	let _guard = crate::session::chat::test_support::ENV_LOCK.lock().await;
 	// A name that is not a local role may be a tap agent, so the lookup reads the default
 	// tap and clones it when it is missing. An empty tap directory keeps the test offline.
-	let _data = TestDataDir::new();
+	let _data = SharedDataDir::new();
 	let default_tap = crate::directories::get_octomind_data_dir()
 		.expect("data dir")
 		.join("taps")
@@ -150,7 +128,7 @@ async fn test_tap_tag_resolution_failure_leaves_session_untouched() {
 	let _guard = crate::session::chat::test_support::ENV_LOCK.lock().await;
 	// Throwaway data dir: no taps installed, no manifest cache — the resolver
 	// must fail fast offline instead of hitting the network.
-	let _data = TestDataDir::new();
+	let _data = SharedDataDir::new();
 	let mut session = ChatSession::for_tests(Vec::new());
 	session.role = "task_refiner".to_string();
 	let mut config = template_config();
@@ -174,7 +152,7 @@ async fn test_switch_without_session_file_fails_and_reverts() {
 	// Throwaway data dir: reinitializing for the new role touches the shared
 	// MCP registries under OCTOMIND_DATA_DIR — keep that off the real dir and
 	// serialized against the other role-switch tests.
-	let _data = TestDataDir::new();
+	let _data = SharedDataDir::new();
 	let mut session = ChatSession::for_tests(Vec::new());
 	session.role = "task_refiner".to_string();
 	let mut config = template_config();
@@ -201,8 +179,8 @@ async fn test_switch_without_session_file_fails_and_reverts() {
 #[serial]
 async fn test_switch_with_session_file_persists_new_role() {
 	let _guard = crate::session::chat::test_support::ENV_LOCK.lock().await;
-	let data = TestDataDir::new();
-	let sessions_dir = data._dir.path().join("sessions");
+	let data = SharedDataDir::new();
+	let sessions_dir = data.path().join("sessions");
 	std::fs::create_dir_all(&sessions_dir).expect("create sessions dir");
 
 	let mut session = ChatSession::for_tests(Vec::new());
@@ -244,4 +222,158 @@ async fn test_switch_with_session_file_persists_new_role() {
 		session.session.session_file.as_ref().unwrap().exists(),
 		"session file must exist after save"
 	);
+}
+
+#[tokio::test]
+#[serial]
+async fn namespace_switch_retires_only_old_tap_bodies_and_grants() {
+	use crate::session::{context, inbox, Session};
+
+	let _guard = crate::session::chat::test_support::ENV_LOCK.lock().await;
+	let data = SharedDataDir::new();
+	let sid = "role-switch-skill-ownership".to_string();
+	let path = data.path().join("sessions");
+	std::fs::create_dir_all(&path).unwrap();
+
+	let mut config = template_config();
+	let mut variant = config.roles.iter().find(|r| r.name == "assistant").unwrap().clone();
+	variant.name = "assistant:draft".to_string();
+	config.roles.push(variant);
+	config.build_role_map();
+
+	let mut session = ChatSession::for_tests(vec![
+		Session::build_message("system", "old system"),
+		Session::build_message("user", "historical user request"),
+		Session::build_message(
+			"user",
+			"<skill name=\"old\" tap_namespace=\"assistant\">\nOLD BODY\n</skill>",
+		),
+		Session::build_message("user", "<skill name=\"local\" source=\"local\">\nLOCAL BODY\n</skill>"),
+	]);
+	session.role = "assistant:draft".into();
+	session.session.info.name = sid.clone();
+	session.session.session_file = Some(path.join(format!("{sid}.jsonl.zst")));
+
+	const SERVER: &str = "role-switch-shared";
+	let function = |name: &str| crate::mcp::McpFunction {
+		name: name.into(),
+		description: String::new(),
+		parameters: serde_json::json!({}),
+		freeform: None,
+		annotations: None,
+	};
+	context::with_session_id(sid.clone(), async {
+		context::set_session_role(&sid, "assistant:draft");
+		inbox::init_inbox_for_session();
+		context::register_active_skill(&sid, "old", Some("assistant"));
+		context::add_env_skill(&sid, "old");
+		context::add_active_skill(&sid, "local");
+		context::register_dynamic_server_for_session(&sid, crate::config::McpServerConfig::builtin(SERVER, 30, vec![]));
+
+		assert!(context::enable_dynamic_functions(
+			&sid,
+			SERVER,
+			vec![function("old_tool"), function("shared_tool")],
+			Some("old")
+		));
+		assert!(context::enable_dynamic_functions(
+			&sid,
+			SERVER,
+			vec![function("local_tool"), function("shared_tool")],
+			Some("local")
+		));
+		assert!(context::enable_dynamic_server_for_session(
+			&sid,
+			SERVER,
+			vec![function("direct_tool")]
+		));
+		for name in ["old", "local"] {
+			context::increment_capability_refcount(&sid, SERVER);
+			context::set_skill_capability_servers(&sid, name, vec![SERVER.to_string()]);
+		}
+		crate::config::runtime_overlay::set_skill_extras(
+			&sid,
+			"old",
+			"role-test-old-cap",
+			std::collections::HashMap::from([("role-test-static".to_string(), vec!["old_extra".to_string()])]),
+		);
+		for source in [
+			inbox::InboxSource::Skill { name: "old".into() },
+			inbox::InboxSource::SkillValidator { name: "old".into() },
+			inbox::InboxSource::Inject,
+		] {
+			inbox::push_inbox_message(inbox::InboxMessage {
+				source,
+				content: "queued".into(),
+			});
+		}
+
+		assert!(matches!(
+			run(&mut session, &mut config, &["assistant"]).await,
+			CommandOutput::Role { changed: true, .. }
+		));
+		assert!(context::has_active_skill(&sid, "old"), "variants share a namespace");
+		assert!(session.session.messages[2].content.contains("OLD BODY"));
+
+		assert!(matches!(
+			run(&mut session, &mut config, &["task_refiner"]).await,
+			CommandOutput::Role { changed: true, .. }
+		));
+		assert_eq!(context::get_session_role(&sid).as_deref(), Some("task_refiner"));
+		assert_eq!(context::get_active_skills(&sid), ["local"]);
+		assert!(context::get_env_skills(&sid).is_empty());
+		assert!(crate::config::runtime_overlay::extras_for_server("role-test-static").is_empty());
+		assert!(
+			session.last_sent_messages.is_empty(),
+			"do not ping the old provider prefix"
+		);
+		assert!(session.session.messages[2].content.contains("no longer active"));
+		assert_eq!(session.session.messages[1].content, "historical user request");
+		assert!(session.session.messages[3].content.contains("LOCAL BODY"));
+		assert!(matches!(
+			inbox::try_pop_inbox_message().unwrap().source,
+			inbox::InboxSource::Inject
+		));
+		assert!(inbox::try_pop_inbox_message().is_none());
+		let functions = context::get_dynamic_server_functions_for_session(&sid, SERVER).unwrap();
+		assert_eq!(
+			functions.into_iter().map(|f| f.name).collect::<Vec<_>>(),
+			["shared_tool", "local_tool", "direct_tool"]
+		);
+	})
+	.await;
+	context::cleanup_session(&sid);
+}
+
+#[tokio::test]
+async fn bound_tap_run_refuses_a_role_switch() {
+	let mut session = ChatSession::for_tests(Vec::new());
+	session.role = "task_refiner".to_string();
+	let mut config = template_config();
+	config.bound_tap_run = true;
+
+	let output = run(&mut session, &mut config, &["assistant"]).await;
+	let CommandOutput::Error { error, context } = output else {
+		panic!("expected Error output");
+	};
+	assert_eq!(error, "This run is bound to its tap role");
+	assert_eq!(context, None);
+	assert_eq!(session.role, "task_refiner", "the role must stay unchanged");
+}
+
+#[tokio::test]
+async fn authored_grants_refuse_a_role_switch() {
+	let mut session = ChatSession::for_tests(Vec::new());
+	session.role = "task_refiner".to_string();
+	let mut config = template_config();
+	config.authored_grants = Some([("alpha".into(), "testsrv".into())].into());
+
+	let output = run(&mut session, &mut config, &["assistant"]).await;
+	let CommandOutput::Error { error, context } = output else {
+		panic!("expected Error output");
+	};
+	// An authored role must not be broadened by a switch, so the switch is refused.
+	assert_eq!(error, "This run is bound to its tap role");
+	assert_eq!(context, None);
+	assert_eq!(session.role, "task_refiner", "the role must stay unchanged");
 }

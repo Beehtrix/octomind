@@ -34,6 +34,51 @@ const PLUGIN_CONTEXT_PREFIX: &str = "plugin_context:";
 /// computed from it, so the model's clock is off by at most this much.
 const TIME_NOTE_INTERVAL_SECS: i64 = 5 * 60;
 
+/// How many meter lines a spending limit is cut into: the model hears about its
+/// spend once per tenth of the tightest limit, never on every request.
+const METER_LINES_PER_LIMIT: f64 = 10.0;
+
+/// Without a limit the next meter line comes when the cost has doubled; this
+/// cost earns the first one.
+const METER_FIRST_LINE_USD: f64 = 0.25;
+
+/// Cost growth since the last meter line that earns the next one.
+fn meter_step(noted_cost: f64, session_limit: Option<f64>, request_limit: Option<f64>) -> f64 {
+	match [session_limit, request_limit].into_iter().flatten().reduce(f64::min) {
+		Some(tightest_limit) => tightest_limit / METER_LINES_PER_LIMIT,
+		None => noted_cost.max(METER_FIRST_LINE_USD),
+	}
+}
+
+/// The meter line: numbers only. The rules about them are in the system prompt
+/// (`spending_section` in `src/session/prompt.rs`), where they are cached.
+/// `[meter] cost $1.50 : $3.50 left of the $5.00 session limit : $0.70 left of the $1.00 turn limit : context 48K tokens : working time 12m05s`
+/// Each limit is `(left, limit)` and absent when not set; context is absent
+/// until the tool definitions are cached.
+fn session_meter(
+	info: &crate::session::SessionInfo,
+	context_tokens: Option<usize>,
+	session_limit: Option<(f64, f64)>,
+	request_limit: Option<(f64, f64)>,
+) -> String {
+	let mut parts = vec![format!("cost ${:.2}", info.total_cost)];
+	if let Some((left, limit)) = session_limit {
+		parts.push(format!("${:.2} left of the ${:.2} session limit", left, limit));
+	}
+	if let Some((left, limit)) = request_limit {
+		parts.push(format!("${:.2} left of the ${:.2} turn limit", left, limit));
+	}
+	if let Some(tokens) = context_tokens {
+		parts.push(format!("context {} tokens", super::utils::format_number(tokens as u64)));
+	}
+	let working_secs = (info.total_api_time_ms + info.total_tool_time_ms) / 1000;
+	parts.push(format!(
+		"working time {}",
+		crate::utils::time::format_duration_short(working_secs)
+	));
+	format!("[meter] {}", parts.join(" : "))
+}
+
 impl ChatSession {
 	/// `request.before`: tell the plugins a model request is about to be made
 	/// and apply their answer. Notes stay queued; the caller writes them at its
@@ -172,7 +217,6 @@ impl ChatSession {
 			}
 
 			use colored::*;
-			use std::io::{self, Write};
 
 			// The notice and the y/N prompt go to stderr: stdout carries the session's
 			// data (`--format jsonl` events, plain answers) and must stay parseable.
@@ -199,12 +243,10 @@ impl ChatSession {
 			}
 
 			// Interactive mode - ask user for confirmation
-			eprint!("{}", "Do you want to continue? (y/N): ".bright_white().bold());
-			io::stderr().flush()?;
-
-			let mut input = String::new();
-			io::stdin().read_line(&mut input)?;
-			let response = input.trim().to_lowercase();
+			let question = format!("{}", "Do you want to continue? (y/N): ".bright_white().bold());
+			let response = crate::utils::terminal_output::read_answer(&question)?
+				.trim()
+				.to_lowercase();
 
 			if response == "y" || response == "yes" {
 				// User confirmed, reset checkpoint to current cost
@@ -371,6 +413,7 @@ impl ChatSession {
 		// seam, so a deferral that held the previous turn does not carry into
 		// this one.
 		self.fold_deferral = None;
+		self.plan_boundary_pending = false;
 		self.session.info.note_turn_start();
 
 		// This response is owned by a genuine user turn, so a `done` report may
@@ -423,6 +466,28 @@ impl ChatSession {
 		Ok(())
 	}
 
+	/// Add a meter line before a model request when the session cost has grown
+	/// by a step since the last line (`meter_step`): a long turn hears about its
+	/// spend a few times, and no request pays for a line that says nothing new.
+	/// The line is appended, so the provider's prompt cache stays valid.
+	pub fn note_session_meter(&mut self, config: &Config) -> Result<()> {
+		let cost = self.session.info.total_cost;
+		let session_limit = Some(config.max_session_spending_threshold).filter(|limit| *limit > 0.0);
+		let request_limit = Some(config.max_request_spending_threshold).filter(|limit| *limit > 0.0);
+		if cost - self.meter_noted_cost < meter_step(self.meter_noted_cost, session_limit, request_limit) {
+			return Ok(());
+		}
+		let session_spent = cost - self.spending_threshold_checkpoint;
+		let request_spent = cost - self.request_spending_checkpoint;
+		let session_limit = session_limit.map(|limit| ((limit - session_spent).max(0.0), limit));
+		let request_limit = request_limit.map(|limit| ((limit - request_spent).max(0.0), limit));
+		let context_tokens = self.raw_context_estimate().map(|raw| self.calibrated(raw));
+		let meter = session_meter(&self.session.info, context_tokens, session_limit, request_limit);
+		self.add_system_managed_user_message(&meter)?;
+		self.meter_noted_cost = cost;
+		Ok(())
+	}
+
 	// Add a system-managed user-role message. Provider APIs still see role=user,
 	// but task/compression/learning logic must not treat it as a user request —
 	// enforced here: unmarked content is wrapped so it always classifies as
@@ -430,6 +495,28 @@ impl ChatSession {
 	pub fn add_system_managed_user_message(&mut self, content: &str) -> Result<()> {
 		let content = crate::session::ensure_system_managed(content);
 		self.push_persisted(crate::session::Session::build_message("user", &content))
+	}
+
+	/// A message the user typed while this turn ran. It joins the turn as the
+	/// user's own words, after the latest tool results, without starting a new
+	/// turn: timing, the completion gate and plugin state stay with the one
+	/// that is running.
+	pub fn add_mid_turn_user_message(&mut self, typed: crate::utils::terminal_output::TypedMessage) -> Result<()> {
+		let content = crate::utils::file_renderer::expand_at_file_refs(&typed.text);
+		let mut message = crate::session::Session::build_message("user", &content);
+		if !typed.images.is_empty() {
+			match self.ensure_model_supports_vision() {
+				Ok(()) => message.images = Some(typed.images),
+				Err(error) => crate::log_error!("{}", error),
+			}
+		}
+		if !typed.videos.is_empty() {
+			match self.ensure_model_supports_video() {
+				Ok(()) => message.videos = Some(typed.videos),
+				Err(error) => crate::log_error!("{}", error),
+			}
+		}
+		self.push_persisted(message)
 	}
 
 	/// Write a message to the session log, then add it to the history.
@@ -466,6 +553,13 @@ impl ChatSession {
 		_operation_cancelled: tokio::sync::watch::Receiver<bool>,
 	) -> Result<()> {
 		shape_background_deliveries(&mut batch, self, config).await?;
+		// The typed results of async tool calls go in first, as the tool results they are.
+		let late =
+			crate::session::chat::response::tool_execution::add_late_tool_results(&mut batch, self, config).await?;
+		// Their deliveries are spent: a turn of nothing else still needs a message to start it.
+		if !late.is_empty() && batch.is_empty() {
+			batch.push(crate::session::chat::response::tool_execution::late_results_note(&late));
+		}
 		// A plugin may refuse an item. It is dropped with the plugin's message
 		// shown, and the next one takes its place at the head of the batch.
 		let mut pending = batch.as_slice();
@@ -473,6 +567,15 @@ impl ChatSession {
 			if !crate::session::inbox::batch_starts_user_turn(pending) {
 				self.add_system_managed_turn_message(&head.content)?;
 			} else {
+				// A user turn that arrives through the inbox (`octomind send`, a webhook)
+				// selects skills like a typed one.
+				crate::mcp::runtime::skill_auto::run_activation(
+					&head.content,
+					&crate::mcp::get_thread_working_directory(),
+					self,
+					config,
+				)
+				.await;
 				match self.submit_prompt(head.content.clone(), &head.content).await {
 					Ok(prompt) => self.add_user_message(&prompt)?,
 					Err(error) => match error.downcast::<crate::plugins::PromptBlocked>() {
@@ -503,13 +606,26 @@ impl ChatSession {
 		_operation_cancelled: tokio::sync::watch::Receiver<bool>,
 	) -> Result<()> {
 		shape_background_deliveries(&mut batch, self, config).await?;
+		crate::session::chat::response::tool_execution::add_late_tool_results(&mut batch, self, config).await?;
 		for msg in &batch {
 			self.add_system_managed_user_message(&msg.content)?;
 		}
 		Ok(())
 	}
 
+	/// Pair a user-initiated MCP call with its normal tool result without inventing provider usage.
+	#[cfg(feature = "tui")]
+	pub(crate) fn record_cli_tool_call(&mut self, call: &crate::mcp::McpToolCall) -> Result<()> {
+		let mut message = crate::session::Session::build_message("assistant", "");
+		message.tool_calls = Some(serde_json::json!([{
+			"id": call.tool_id, "type": "function",
+			"function": {"name": call.tool_name, "arguments": call.parameters.to_string()},
+		}]));
+		self.push_persisted(message)
+	}
+
 	// Add a tool message
+	#[allow(clippy::too_many_arguments)]
 	pub fn add_tool_message(
 		&mut self,
 		content: &str,
@@ -518,6 +634,7 @@ impl ChatSession {
 		_config: &Config,
 		images: Vec<crate::session::image::ImageAttachment>,
 		script_calls: Vec<crate::mcp::ScriptCall>,
+		tool_result_status: Option<octolib::llm::ToolResultStatus>,
 	) -> Result<()> {
 		// Tool result content is persisted as a Message JSON below; no separate log entry.
 		// Create the tool message
@@ -533,6 +650,7 @@ impl ChatSession {
 			name: Some(tool_name.to_string()),
 			images: (!images.is_empty()).then_some(images),
 			script_calls,
+			tool_result_status,
 			..Default::default()
 		};
 

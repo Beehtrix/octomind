@@ -18,6 +18,8 @@
 //! installed on the machine (list is asserted as "answers", not contents).
 
 use super::*;
+use crate::directories::test_support::SharedDataDir;
+use crate::mcp::runtime::fake_mcp_server::{ConnectedServerGuard, SessionScopeGuard};
 use crate::session::chat::test_support::EnvGuard;
 use serial_test::serial;
 
@@ -179,25 +181,20 @@ async fn test_load_env_capabilities_reports_failures_per_name() {
 }
 
 // ---------------------------------------------------------------------------
-// Sandboxed tap fixtures — OCTOMIND_DATA_DIR points at a temp dir carrying
+// Sandboxed tap fixtures — the data dir is a temp dir carrying
 // a local tap, so enable/disable/list run against fixture capabilities only,
 // never against whatever taps happen to be installed on this machine.
 // ---------------------------------------------------------------------------
 
 struct CapSandbox {
-	_env: EnvGuard,
+	_data: SharedDataDir,
 	dir: std::path::PathBuf,
 }
 
 impl CapSandbox {
-	fn new(tag: &str) -> Self {
-		let env = EnvGuard::new(&["OCTOMIND_DATA_DIR"]);
-		let dir = std::env::temp_dir().join(format!("octomind-cap-{tag}-{}", std::process::id()));
-		if dir.exists() {
-			std::fs::remove_dir_all(&dir).expect("clear stale sandbox");
-		}
-		std::fs::create_dir_all(&dir).expect("create sandbox");
-		std::env::set_var("OCTOMIND_DATA_DIR", &dir);
+	fn new(_tag: &str) -> Self {
+		let data = SharedDataDir::new();
+		let dir = data.path().to_path_buf();
 		let tap_root = dir.join("taps").join("captest").join("octomind-tap");
 		std::fs::create_dir_all(tap_root.join("capabilities")).expect("tap capabilities dir");
 		std::fs::write(
@@ -208,7 +205,7 @@ impl CapSandbox {
 			),
 		)
 		.expect("write taps.toml");
-		Self { _env: env, dir }
+		Self { _data: data, dir }
 	}
 
 	/// Install a fixture capability: `config.toml` (triggers/domains) plus a
@@ -228,12 +225,6 @@ impl CapSandbox {
 
 	fn tap_root(&self) -> std::path::PathBuf {
 		self.dir.join("taps").join("captest").join("octomind-tap")
-	}
-}
-
-impl Drop for CapSandbox {
-	fn drop(&mut self) {
-		let _ = std::fs::remove_dir_all(&self.dir);
 	}
 }
 
@@ -285,7 +276,7 @@ fn seed_cap(name: &str, server: &str, tools: &[&str], age_secs: u64) {
 		name.to_string(),
 		CapState {
 			server_tools: vec![(server.to_string(), tools.iter().map(|t| t.to_string()).collect())],
-			last_used: std::time::Instant::now() - std::time::Duration::from_secs(age_secs),
+			last_used: Some(std::time::Instant::now() - std::time::Duration::from_secs(age_secs)),
 		},
 	);
 }
@@ -303,11 +294,35 @@ fn clear_seeded_caps(names: &[&str]) {
 /// leaked by whichever test ran before it (a failed assert skips cleanup).
 /// Only OUR `captest-*` entries are dropped: other test modules share this
 /// registry WITHOUT #[serial], so a full clear would race their entries.
+/// Activation also installs the capability's tool grants in the process-global
+/// runtime overlay, which only `clear_capability_extras` removes, so every
+/// dropped name loses its overlay entry here too.
 fn reset_registry() {
-	registry()
-		.write()
-		.unwrap()
-		.retain(|name, _| !name.starts_with("captest-"));
+	let dropped: Vec<String> = {
+		let caps = registry();
+		let mut reg = caps.write().unwrap();
+		let dropped = reg
+			.keys()
+			.filter(|name| name.starts_with("captest-"))
+			.cloned()
+			.collect();
+		reg.retain(|name, _| !name.starts_with("captest-"));
+		dropped
+	};
+	for name in &dropped {
+		crate::config::runtime_overlay::clear_capability_extras(name);
+	}
+}
+
+/// Drops this test's registry entries and dynamic servers when the test ends,
+/// panic or not: a failed assertion must not leak state into the next test.
+struct RegistryGuard;
+
+impl Drop for RegistryGuard {
+	fn drop(&mut self) {
+		reset_registry();
+		crate::mcp::runtime::dynamic::clear_all();
+	}
 }
 
 /// `active_count()` counts foreign entries too: other test modules share this
@@ -692,12 +707,96 @@ async fn test_capability_disable_failure_reinserts_cap_for_retry() {
 
 #[tokio::test]
 #[serial]
+async fn fifth_capability_preserves_script_tools_only_in_code_mode() {
+	let sb = CapSandbox::new("mode");
+	install_fixture_caps(&sb);
+	let (url, mut child) = crate::mcp::mod_tests::spawn_fake_http_server("cap-mode").await;
+	sb.cap(
+		"captest-echo",
+		"triggers = [\"echo text\"]",
+		&format!(
+			"[[mcp.servers]]\nname = \"probe\"\ntype = \"http\"\nurl = \"{url}\"\ntimeout_seconds = 10\ntools = []"
+		),
+	);
+	for name in ["captest-b", "captest-c", "captest-d"] {
+		sb.cap(
+			name,
+			"triggers = [\"install tools\"]",
+			"[deps]\nrequire = [\"captest/tool\"]",
+		);
+	}
+
+	for code_mode in [true, false] {
+		let mut config = test_config();
+		config.mcp.code_mode = code_mode;
+		config.mcp_response_tokens_threshold = 1;
+		config.mcp.servers = vec![crate::config::McpServerConfig::builtin("core", 30, vec![])];
+		let sid = format!("cap-mode-{}", uuid::Uuid::new_v4());
+		crate::session::context::with_session_id(sid.clone(), async {
+			crate::session::context::init_session_services("assistant", Default::default());
+			crate::mcp::tool_map::initialize_tool_map(&config).await.unwrap();
+			for name in ["captest-echo", "captest-b", "captest-c", "captest-d"] {
+				let enabled = handle_enable(&cap_call(serde_json::json!({"name": name})), &config)
+					.await
+					.unwrap();
+				assert!(!is_err(&enabled), "{}", text_of(&enabled));
+			}
+			let (tool, params) = if code_mode {
+				(
+					"code",
+					serde_json::json!({"script": "return await probe.echo({text: 'retained'})"}),
+				)
+			} else {
+				("echo", serde_json::json!({"text": "retained"}))
+			};
+			let mut call = cap_call(params);
+			call.tool_name = tool.into();
+			if !code_mode {
+				// A real dispatch protects the oldest capability, making B the LRU.
+				let (result, _) = crate::mcp::execute_tool_call(&call, &config, None).await.unwrap();
+				assert!(!is_err(&result), "{}", text_of(&result));
+			}
+			activate_capability_inline("captest-deps-ok", &config).await.unwrap();
+			assert_eq!(is_active("captest-b"), code_mode);
+			assert_eq!(active_count(), if code_mode { 5 } else { 4 });
+			if code_mode {
+				let model = crate::mcp::get_model_functions(&config).await;
+				assert!(model.iter().any(|f| f.name == "search_tools"));
+				assert!(!model.iter().any(|f| f.name == "echo"));
+			}
+			let (result, _) = crate::mcp::execute_tool_call(&call, &config, None).await.unwrap();
+			assert!(
+				!is_err(&result) && text_of(&result).contains("retained"),
+				"{}",
+				text_of(&result)
+			);
+			assert_eq!(
+				registry().read().unwrap()["captest-echo"].last_used.is_none(),
+				code_mode
+			);
+			let disabled = handle_disable(&cap_call(serde_json::json!({"name": "captest-echo"})), &config)
+				.await
+				.unwrap();
+			assert!(!is_err(&disabled), "{}", text_of(&disabled));
+			assert!(crate::mcp::tool_map::get_server_for_tool("echo").is_none());
+		})
+		.await;
+		crate::session::context::cleanup_session(&sid);
+		crate::mcp::client::disconnect("probe");
+		crate::mcp::server::clear_function_cache_for_server("probe");
+	}
+	child.kill().await.unwrap();
+}
+
+#[tokio::test]
+#[serial]
 async fn test_capability_lru_eviction_on_enable() {
 	let sb = CapSandbox::new("lru");
 	install_fixture_caps(&sb);
 	crate::mcp::runtime::dynamic::clear_all();
 	reset_registry();
 	let mut config = test_config();
+	config.mcp.code_mode = false;
 	config.mcp.servers.push(crate::config::McpServerConfig::builtin(
 		"captest-static-srv",
 		30,
@@ -738,6 +837,7 @@ async fn test_touch_capability_for_server_protects_from_eviction() {
 	crate::mcp::runtime::dynamic::clear_all();
 	reset_registry();
 	let mut config = test_config();
+	config.mcp.code_mode = false;
 	config.mcp.servers.push(crate::config::McpServerConfig::builtin(
 		"captest-static-srv",
 		30,
@@ -776,7 +876,7 @@ async fn test_capability_list_markers_and_triggers_preview() {
 	install_fixture_caps(&sb);
 	let config = test_config();
 	reset_registry();
-	mark_active("captest-static", vec![]);
+	mark_active("captest-static", vec![], config.mcp.code_mode);
 
 	let result = execute_capability_command(&cap_call(serde_json::json!({"action": "list"})), &config)
 		.await
@@ -880,7 +980,7 @@ async fn test_activate_capability_inline_mirrors_handle_enable() {
 	let config = test_config();
 
 	// Already active → idempotent empty result.
-	mark_active("captest-dynamic", vec![]);
+	mark_active("captest-dynamic", vec![], config.mcp.code_mode);
 	let activated = activate_capability_inline("captest-dynamic", &config).await;
 	assert_eq!(activated.unwrap(), Vec::<String>::new());
 
@@ -1194,12 +1294,9 @@ async fn test_capability_list_marks_missing_env() {
 #[tokio::test]
 #[serial]
 async fn test_capability_enumeration_fails_when_taps_broken() {
-	let _env = EnvGuard::new(&["OCTOMIND_DATA_DIR"]);
-	let dir = std::env::temp_dir().join(format!("octomind-cap-broken-{}", std::process::id()));
-	let _ = std::fs::remove_dir_all(&dir);
-	std::fs::create_dir_all(&dir).expect("create sandbox");
+	let data = SharedDataDir::new();
+	let dir = data.path().to_path_buf();
 	std::fs::write(dir.join("taps.toml"), "not valid toml [[[").expect("broken taps.toml");
-	std::env::set_var("OCTOMIND_DATA_DIR", &dir);
 
 	let config = test_config();
 
@@ -1244,6 +1341,7 @@ async fn test_lru_eviction_disable_failure_is_nonfatal() {
 	reset_registry();
 
 	let mut config = test_config();
+	config.mcp.code_mode = false;
 	// Debug level + a present config so the eviction-failure log arguments
 	// actually evaluate inside the session scope.
 	config.log_level = crate::config::LogLevel::Debug;
@@ -1459,6 +1557,44 @@ fn judged_cap(name: &str) -> ResolvedCapability {
 	}
 }
 
+#[tokio::test]
+#[serial]
+async fn only_a_fully_listed_external_capability_needs_no_runtime_grant() {
+	let (url, mut child) = crate::mcp::mod_tests::spawn_fake_http_server("cap-scriptable").await;
+	let server = crate::config::McpServerConfig::http("cap_scriptable", &url, 10, vec!["echo".into()]);
+	let mut config = test_config();
+	config.mcp.servers = vec![server.clone()];
+	let sid = format!("cap-scriptable-{}", uuid::Uuid::new_v4());
+	with_session_id(sid.clone(), async {
+		crate::session::context::init_session_services("assistant", Default::default());
+		crate::mcp::tool_map::initialize_tool_map(&config).await.unwrap();
+		let mut cap = judged_cap("test-cap");
+		assert!(!already_scriptable(&cap, &config).await);
+		cap.mcp_servers.push(server.clone());
+		cap.allowed_tools.push("cap_scriptable:echo".into());
+		assert!(already_scriptable(&cap, &config).await);
+		let mut call = cap_call(serde_json::json!({"script": "return await cap_scriptable.echo({text: 'ready'})"}));
+		call.tool_name = "code".into();
+		let (result, _) = crate::mcp::execute_tool_call(&call, &config, None).await.unwrap();
+		assert!(
+			!is_err(&result) && text_of(&result).contains("ready"),
+			"{}",
+			text_of(&result)
+		);
+		assert!(!is_active(&cap.name));
+		cap.allowed_tools = vec!["cap_scriptable:*".into()];
+		assert!(
+			!already_scriptable(&cap, &config).await,
+			"the role does not grant extra_tool"
+		);
+	})
+	.await;
+	crate::session::context::cleanup_session(&sid);
+	child.kill().await.unwrap();
+	crate::mcp::client::disconnect(server.name());
+	crate::mcp::server::clear_function_cache_for_server(server.name());
+}
+
 fn capability_choice(choice: &str, probabilities: &[(&str, f64)]) -> serde_json::Value {
 	let probabilities: std::collections::BTreeMap<&str, f64> = probabilities.iter().copied().collect();
 	serde_json::json!({"judgements": {"capability": {
@@ -1470,7 +1606,7 @@ fn capability_choice(choice: &str, probabilities: &[(&str, f64)]) -> serde_json:
 
 async fn judging_plugin(sid: &str, answers: Vec<serde_json::Value>) -> StubPlugin {
 	let stub = StubPlugin::new(&["judge"]).queue(answers);
-	connect_stub(sid, "developer", std::path::Path::new("/tmp"), &stub).await;
+	connect_stub(sid, "developer", &std::env::temp_dir(), &stub).await;
 	stub
 }
 
@@ -1682,4 +1818,701 @@ async fn test_capability_disable_keeps_tool_a_skill_still_grants() {
 	crate::config::runtime_overlay::clear_session_skill_extras("captest-session");
 	crate::mcp::tool_map::unregister_dynamic_server_tools("orchestration", &["tap".to_string()]);
 	crate::mcp::runtime::dynamic::clear_all();
+}
+
+// ---------------------------------------------------------------------------
+// The dynamic register-then-connect arm of `handle_enable`, the "filter
+// matched nothing" summary, `already_scriptable` rejections, and the scoring
+// outcomes of `auto_activate_capabilities_for_intent`.
+// ---------------------------------------------------------------------------
+
+/// A stdio server that can never spawn: the command does not exist, so every
+/// connect attempt fails immediately and offline.
+fn unconnectable_server(name: &str) -> crate::config::McpServerConfig {
+	toml::from_str(&format!(
+		"name = \"{name}\"\ntype = \"stdio\"\ncommand = \"captest-no-such-binary\"\nargs = []\ntimeout_seconds = 5\ntools = []\n"
+	))
+	.expect("stdio server config parses")
+}
+
+/// A capability whose server the role does not run: its tools are not in the
+/// script catalog, so code mode must not treat it as already scriptable.
+#[tokio::test]
+#[serial]
+async fn test_already_scriptable_rejects_server_the_role_does_not_run() {
+	let _registry = RegistryGuard;
+	let mut config = test_config();
+	config.mcp.servers.push(crate::config::McpServerConfig::builtin(
+		"captest-scriptable-role-srv",
+		30,
+		vec![],
+	));
+	let mut cap = judged_cap("captest-scriptable");
+	cap.mcp_servers = vec![crate::config::McpServerConfig::builtin(
+		"captest-scriptable-other-srv",
+		30,
+		vec![],
+	)];
+
+	assert!(!already_scriptable(&cap, &config).await);
+}
+
+/// A builtin server never reaches the script catalog through an external
+/// server entry, so a capability wired to one is not already scriptable.
+#[tokio::test]
+#[serial]
+async fn test_already_scriptable_rejects_builtin_server() {
+	let _registry = RegistryGuard;
+	let mut config = test_config();
+	config.mcp.servers.push(crate::config::McpServerConfig::builtin(
+		"captest-scriptable-role-srv",
+		30,
+		vec![],
+	));
+	let mut cap = judged_cap("captest-scriptable");
+	cap.mcp_servers = vec![crate::config::McpServerConfig::builtin(
+		"captest-scriptable-role-srv",
+		30,
+		vec![],
+	)];
+
+	assert!(!already_scriptable(&cap, &config).await);
+}
+
+/// A role server that grants the capability no tool at all (here: one that
+/// cannot even be reached) leaves nothing in the catalog to script.
+#[tokio::test]
+#[serial]
+async fn test_already_scriptable_rejects_server_that_grants_no_tools() {
+	let _registry = RegistryGuard;
+	let mut config = test_config();
+	config
+		.mcp
+		.servers
+		.push(unconnectable_server("captest-scriptable-stdio-srv"));
+	let mut cap = judged_cap("captest-scriptable");
+	cap.mcp_servers = vec![unconnectable_server("captest-scriptable-stdio-srv")];
+	cap.allowed_tools = vec!["captest-scriptable-stdio-srv:*".to_string()];
+
+	let scriptable = tokio::time::timeout(std::time::Duration::from_secs(30), already_scriptable(&cap, &config))
+		.await
+		.expect("an unspawnable server must fail fast, not hang");
+	assert!(!scriptable);
+}
+
+/// A fully dynamic server is registered before it is connected: a server that
+/// cannot spawn reports the connect failure, and the capability stays inactive.
+#[tokio::test]
+#[serial]
+async fn test_handle_enable_dynamic_server_registers_before_it_connects() {
+	let _registry = RegistryGuard;
+	let sb = CapSandbox::new("dynstdio");
+	sb.cap(
+		"captest-dynstdio",
+		"triggers = [\"use the dynstdio cap\"]\n",
+		"[[mcp.servers]]\nname = \"captest-dynstdio-srv\"\ntype = \"stdio\"\ncommand = \"captest-no-such-binary\"\nargs = []\ntimeout_seconds = 5\ntools = []\n",
+	);
+	crate::mcp::runtime::dynamic::clear_all();
+	reset_registry();
+	let config = test_config();
+
+	let result = tokio::time::timeout(
+		std::time::Duration::from_secs(30),
+		execute_capability_command(
+			&cap_call(serde_json::json!({"action": "enable", "name": "captest-dynstdio"})),
+			&config,
+		),
+	)
+	.await
+	.expect("an unspawnable server must fail fast, not hang")
+	.expect("dispatch");
+	assert!(is_err(&result));
+	assert!(
+		text_of(&result).contains("Failed to enable server 'captest-dynstdio-srv'"),
+		"got: {}",
+		text_of(&result)
+	);
+	assert!(!is_active("captest-dynstdio"));
+}
+
+/// A filter that matches no tool the static server reports still activates the
+/// capability, and says so instead of claiming "Tools available: none".
+#[tokio::test]
+#[serial]
+async fn test_handle_enable_filter_matching_no_tool_reports_none() {
+	let _registry = RegistryGuard;
+	let sb = CapSandbox::new("static-nofilter");
+	sb.cap(
+		"captest-static-nofilter",
+		"triggers = [\"use the static nofilter cap\"]\n",
+		"[[mcp.servers]]\nname = \"captest-static-nofilter-srv\"\ntype = \"builtin\"\ntimeout_seconds = 30\ntools = []\n\n[roles.mcp]\nallowed_tools = [\"captest-static-nofilter-srv:captest_no_such_tool_*\"]\n",
+	);
+	crate::mcp::runtime::dynamic::clear_all();
+	reset_registry();
+	let mut config = test_config();
+	config.mcp.servers.push(crate::config::McpServerConfig::builtin(
+		"captest-static-nofilter-srv",
+		30,
+		vec![],
+	));
+	crate::mcp::tool_map::initialize_tool_map(&config)
+		.await
+		.expect("init tool map");
+
+	let result = execute_capability_command(
+		&cap_call(serde_json::json!({"action": "enable", "name": "captest-static-nofilter"})),
+		&config,
+	)
+	.await
+	.expect("dispatch");
+	assert!(!is_err(&result), "enable failed: {}", text_of(&result));
+	let msg = text_of(&result);
+	assert!(
+		msg.contains("Activated 1 server(s): captest-static-nofilter-srv"),
+		"got: {msg}"
+	);
+	assert!(
+		msg.contains(
+			"Tools available: none — the configured allowed_tools filter excluded every tool the server reported"
+		),
+		"got: {msg}"
+	);
+	assert!(is_active("captest-static-nofilter"));
+	assert!(crate::mcp::tool_map::get_server_for_tool("captest_no_such_tool_x").is_none());
+}
+
+/// The clear winner activates — and an authored role, whose tool set is fixed,
+/// activates nothing at all for the same intent.
+#[tokio::test]
+#[serial]
+#[serial_test::serial(embed_model)]
+async fn test_auto_activate_winner_activates_and_authored_role_does_not() {
+	let _registry = RegistryGuard;
+	let sb = CapSandbox::new("autowin");
+	sb.cap(
+		"captest-autowin",
+		"triggers = [\"inspect the postgres query plan for slow selects\"]\n",
+		"[[mcp.servers]]\nname = \"captest-autowin-srv\"\ntype = \"builtin\"\ntimeout_seconds = 30\ntools = []\n\n[roles.mcp]\nallowed_tools = [\"captest-autowin-srv:tool_alpha\"]\n",
+	);
+	crate::mcp::runtime::dynamic::clear_all();
+	reset_registry();
+	let mut config = test_config();
+	config.mcp.servers.push(crate::config::McpServerConfig::builtin(
+		"captest-autowin-srv",
+		30,
+		vec![],
+	));
+	crate::mcp::tool_map::initialize_tool_map(&config)
+		.await
+		.expect("init tool map");
+
+	// Scoring runs only once the embedding model is live.
+	crate::embeddings::embed("warm up the embedding model")
+		.await
+		.expect("embedding model loads");
+
+	let intent = "please inspect the postgres query plan for slow selects";
+	let activated = auto_activate_capabilities_for_intent(intent, &config).await;
+	assert_eq!(activated, vec!["captest-autowin".to_string()]);
+	assert!(is_active("captest-autowin"));
+
+	reset_registry();
+	config.authored_grants = Some([("captest-autowin".to_string(), "captest-autowin-srv".to_string())].into());
+	let activated = auto_activate_capabilities_for_intent(intent, &config).await;
+	assert!(activated.is_empty());
+	assert!(!is_active("captest-autowin"));
+}
+
+/// An intent unrelated to every installed trigger clears neither the threshold
+/// nor the margin, so nothing activates.
+#[tokio::test]
+#[serial]
+#[serial_test::serial(embed_model)]
+async fn test_auto_activate_unrelated_intent_activates_nothing() {
+	let _registry = RegistryGuard;
+	let sb = CapSandbox::new("autounrelated");
+	sb.cap(
+		"captest-autounrelated",
+		"triggers = [\"inspect the postgres query plan for slow selects\"]\n",
+		"[[mcp.servers]]\nname = \"captest-autounrelated-srv\"\ntype = \"builtin\"\ntimeout_seconds = 30\ntools = []\n",
+	);
+	crate::mcp::runtime::dynamic::clear_all();
+	reset_registry();
+	let config = test_config();
+
+	crate::embeddings::embed("warm up the embedding model")
+		.await
+		.expect("embedding model loads");
+
+	let activated =
+		auto_activate_capabilities_for_intent("bake a chocolate souffle with butter and eggs in the oven", &config)
+			.await;
+	assert!(activated.is_empty());
+	assert!(!is_active("captest-autounrelated"));
+}
+
+/// A capability whose config declares no triggers is rejected when the
+/// registry enumerates it (`read_capability_config` bails on an empty list),
+/// so the turn gets no capability and the cap never becomes active.
+#[tokio::test]
+#[serial]
+#[serial_test::serial(embed_model)]
+async fn test_auto_activate_capability_without_triggers_activates_nothing() {
+	let _registry = RegistryGuard;
+	let sb = CapSandbox::new("autonotriggers");
+	sb.cap(
+		"captest-autonotriggers",
+		"triggers = []\n",
+		"[[mcp.servers]]\nname = \"captest-autonotriggers-srv\"\ntype = \"builtin\"\ntimeout_seconds = 30\ntools = []\n",
+	);
+	crate::mcp::runtime::dynamic::clear_all();
+	reset_registry();
+	let config = test_config();
+
+	crate::embeddings::embed("warm up the embedding model")
+		.await
+		.expect("embedding model loads");
+
+	let activated =
+		auto_activate_capabilities_for_intent("please inspect the postgres query plan for slow selects", &config).await;
+	assert!(activated.is_empty());
+	assert!(!is_active("captest-autonotriggers"));
+}
+
+/// A capability whose required env keys are unset never activates: the
+/// pre-scoring filter and the re-check in `activate_capability_inline` both
+/// drop it, so however close the intent is to its trigger the turn gets no
+/// capability. Its server is a builtin that would start, so an unset key is the
+/// only reason nothing activates. The placeholder anywhere in the wiring marks
+/// the capability env-gated (`capability_env_keys` scans the whole provider
+/// file).
+#[tokio::test]
+#[serial]
+#[serial_test::serial(embed_model)]
+async fn test_auto_activate_env_gated_capability_never_activates_while_its_key_is_unset() {
+	let _registry = RegistryGuard;
+	let sb = CapSandbox::new("autoenv");
+	sb.cap(
+		"captest-autoenv",
+		"triggers = [\"inspect the postgres query plan for slow selects\"]\n",
+		"[[mcp.servers]]\nname = \"captest-autoenv-srv\"\ntype = \"builtin\"\ntimeout_seconds = 30\ntools = []\nenv = { API_KEY = \"{{ENV:CAPTEST_AUTOENV_KEY}}\" }\n",
+	);
+	crate::mcp::runtime::dynamic::clear_all();
+	reset_registry();
+	let _env = EnvGuard::new(&["CAPTEST_AUTOENV_KEY"]);
+	std::env::remove_var("CAPTEST_AUTOENV_KEY");
+	let mut config = test_config();
+	config.mcp.servers.push(crate::config::McpServerConfig::builtin(
+		"captest-autoenv-srv",
+		30,
+		vec![],
+	));
+	crate::mcp::tool_map::initialize_tool_map(&config)
+		.await
+		.expect("init tool map");
+
+	crate::embeddings::embed("warm up the embedding model")
+		.await
+		.expect("embedding model loads");
+
+	let activated =
+		auto_activate_capabilities_for_intent("please inspect the postgres query plan for slow selects", &config).await;
+	assert!(activated.is_empty());
+	assert!(!is_active("captest-autoenv"));
+}
+
+/// The cosine winner whose server cannot start is not activated: the failure
+/// is logged and the turn gets no capability.
+#[tokio::test]
+#[serial]
+#[serial_test::serial(embed_model)]
+async fn test_auto_activate_capability_whose_server_cannot_start_activates_nothing() {
+	let _registry = RegistryGuard;
+	let sb = CapSandbox::new("autofail");
+	sb.cap(
+		"captest-autofail",
+		"triggers = [\"start the unconnectable capability server now\"]\n",
+		"[[mcp.servers]]\nname = \"captest-autofail-srv\"\ntype = \"stdio\"\ncommand = \"captest-no-such-binary\"\nargs = []\ntimeout_seconds = 5\ntools = []\n",
+	);
+	crate::mcp::runtime::dynamic::clear_all();
+	reset_registry();
+	let config = test_config();
+
+	crate::embeddings::embed("warm up the embedding model")
+		.await
+		.expect("embedding model loads");
+
+	let activated = tokio::time::timeout(
+		std::time::Duration::from_secs(30),
+		auto_activate_capabilities_for_intent("start the unconnectable capability server now", &config),
+	)
+	.await
+	.expect("an unspawnable server must fail fast, not hang");
+	assert!(activated.is_empty());
+	assert!(!is_active("captest-autofail"));
+}
+
+// ---------------------------------------------------------------------------
+// Inline activation: a capability-declared server the role does not run, and
+// the env gate in front of it.
+// ---------------------------------------------------------------------------
+
+/// Inline activation brings up a server the role never declared: it registers
+/// the server the capability declares and enables it, so the capability tools
+/// are callable without a role config entry. Fails if `activate_capability_inline`
+/// stops registering (capability.rs:1416-1419) or stops recording the server it
+/// enabled (1420-1422).
+#[tokio::test]
+#[serial]
+async fn inline_activation_brings_up_a_server_the_role_does_not_run() {
+	let _registry = RegistryGuard;
+	let server = crate::mcp::runtime::fake_mcp_server::spawn_fake_mcp_server().await;
+	let sb = CapSandbox::new("inlinehttp");
+	sb.cap(
+		"captest-inline-http",
+		"triggers = [\"use the inline http cap\"]\n",
+		&format!(
+			"[[mcp.servers]]\nname = \"captest-inline-srv\"\ntype = \"http\"\nurl = \"{}\"\ntimeout_seconds = 10\ntools = []\n",
+			&*server
+		),
+	);
+	crate::mcp::runtime::dynamic::clear_all();
+	reset_registry();
+	let config = test_config();
+
+	{
+		let _connected = ConnectedServerGuard("captest-inline-srv".to_string());
+
+		let servers = activate_capability_inline("captest-inline-http", &config)
+			.await
+			.expect("inline activation brings a capability-declared server up");
+
+		assert_eq!(servers, vec!["captest-inline-srv".to_string()]);
+		assert!(is_active("captest-inline-http"));
+		assert!(
+			crate::mcp::runtime::dynamic::list_servers()
+				.iter()
+				.any(|(name, _, enabled)| name == "captest-inline-srv" && *enabled),
+			"the server the capability declares is registered and enabled"
+		);
+	}
+
+	assert!(
+		!crate::mcp::runtime::dynamic::list_servers()
+			.iter()
+			.any(|(name, _, _)| name == "captest-inline-srv"),
+		"the guard unregisters the server it brought up"
+	);
+}
+
+/// Inline activation refuses a capability whose required env var is unset and
+/// names the key, exactly as `capability enable` does: auto-activation can never
+/// bring up a server that would fail on its first call. Fails if the gate at
+/// capability.rs:1364-1375 is removed.
+#[tokio::test]
+#[serial]
+async fn inline_activation_refuses_a_capability_whose_env_key_is_missing() {
+	let _registry = RegistryGuard;
+	let _env = EnvGuard::new(&["CAPTEST_INLINE_MISSING"]);
+	std::env::remove_var("CAPTEST_INLINE_MISSING");
+	let sb = CapSandbox::new("inlineenv");
+	sb.cap(
+		"captest-inline-env",
+		"triggers = [\"use the inline env cap\"]\n",
+		"[[mcp.servers]]\nname = \"captest-inline-env-srv\"\ntype = \"builtin\"\ntimeout_seconds = 30\ntools = []\nenv = { API_KEY = \"{{ENV:CAPTEST_INLINE_MISSING}}\" }\n",
+	);
+	crate::mcp::runtime::dynamic::clear_all();
+	reset_registry();
+	let config = test_config();
+
+	let error = activate_capability_inline("captest-inline-env", &config)
+		.await
+		.expect_err("a capability whose env key is missing must not activate");
+
+	assert!(
+		error.to_string().contains("CAPTEST_INLINE_MISSING"),
+		"the refusal names the missing key: {error:#}"
+	);
+	assert!(!is_active("captest-inline-env"));
+}
+
+/// An authored role has a fixed set of tools, so `OCTOMIND_CAPABILITIES` must
+/// not even attempt a capability for it: no progress event, nothing active.
+/// Fails if the authored-role gate at capability.rs:915-917 is removed.
+#[tokio::test]
+#[serial]
+async fn an_authored_role_never_loads_env_capabilities() {
+	let _registry = RegistryGuard;
+	let _env = EnvGuard::new(&["OCTOMIND_CAPABILITIES"]);
+	let sb = CapSandbox::new("envauthored");
+	install_fixture_caps(&sb);
+	std::env::set_var("OCTOMIND_CAPABILITIES", "captest-deps-ok");
+	crate::mcp::runtime::dynamic::clear_all();
+	reset_registry();
+
+	let mut config = test_config();
+	config.authored_grants = Some([("captest-deps-ok".to_string(), "captest-deps-ok-srv".to_string())].into());
+
+	let events = std::sync::atomic::AtomicUsize::new(0);
+	load_env_capabilities(
+		&config,
+		Some(&|_progress| {
+			events.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		}),
+	)
+	.await;
+
+	assert_eq!(
+		events.load(std::sync::atomic::Ordering::SeqCst),
+		0,
+		"an authored role gets no capability attempt at all"
+	);
+	assert!(!is_active("captest-deps-ok"));
+}
+
+/// In code mode a winner whose tools are already in the script catalog needs no
+/// second, runtime grant: nothing activates. Fails if the code-mode short
+/// circuit at capability.rs:1165-1167 is removed.
+#[tokio::test]
+#[serial]
+#[serial_test::serial(embed_model)]
+async fn a_code_mode_winner_already_in_the_script_catalog_is_not_activated() {
+	let _registry = RegistryGuard;
+	let server = crate::mcp::runtime::fake_mcp_server::spawn_fake_mcp_server().await;
+	let _connected = ConnectedServerGuard("captest-scriptwin-srv".to_string());
+	let sb = CapSandbox::new("scriptwin");
+	sb.cap(
+		"captest-scriptwin",
+		"triggers = [\"inspect the postgres query plan for slow selects\"]\n",
+		&format!(
+			"[[mcp.servers]]\nname = \"captest-scriptwin-srv\"\ntype = \"http\"\nurl = \"{}\"\ntimeout_seconds = 10\ntools = []\n\n[roles.mcp]\nallowed_tools = [\"captest-scriptwin-srv:echo\"]\n",
+			&*server
+		),
+	);
+	crate::mcp::runtime::dynamic::clear_all();
+	reset_registry();
+
+	let mut config = test_config();
+	config.mcp.code_mode = true;
+	config.mcp.servers = vec![crate::config::McpServerConfig::http(
+		"captest-scriptwin-srv",
+		&server,
+		10,
+		vec!["echo".into()],
+	)];
+
+	let sid = format!("cap-scriptwin-{}", uuid::Uuid::new_v4());
+	let _session = SessionScopeGuard(sid.clone());
+	crate::session::context::with_session_id(sid.clone(), async {
+		crate::session::context::init_session_services("assistant", Default::default());
+		crate::mcp::tool_map::initialize_tool_map(&config)
+			.await
+			.expect("init tool map");
+		crate::embeddings::embed("warm up the embedding model")
+			.await
+			.expect("embedding model loads");
+
+		let intent = "please inspect the postgres query plan for slow selects";
+
+		// Positive control: in direct mode the same intent activates the winner, so
+		// an empty result in code mode can only come from the short circuit, never
+		// from "there was no winner".
+		let mut direct = config.clone();
+		direct.mcp.code_mode = false;
+		reset_registry();
+		crate::mcp::runtime::dynamic::clear_all();
+		let activated_direct = auto_activate_capabilities_for_intent(intent, &direct).await;
+		assert_eq!(
+			activated_direct,
+			vec!["captest-scriptwin".to_string()],
+			"direct mode grants the winner a runtime activation"
+		);
+		assert!(is_active("captest-scriptwin"));
+		assert!(
+			crate::config::runtime_overlay::snapshot().contains_key("captest-scriptwin"),
+			"the direct phase installs the capability's tool grants in the runtime overlay"
+		);
+
+		// Code mode: the same winner is already scriptable, so nothing activates.
+		reset_registry();
+		crate::mcp::runtime::dynamic::clear_all();
+		let activated = auto_activate_capabilities_for_intent(intent, &config).await;
+
+		assert!(
+			activated.is_empty(),
+			"a capability already scriptable needs no runtime grant: {activated:?}"
+		);
+		assert!(!is_active("captest-scriptwin"));
+		assert!(
+			!crate::config::runtime_overlay::snapshot().contains_key("captest-scriptwin"),
+			"reset_registry drops the overlay entry of every name it drops"
+		);
+	})
+	.await;
+}
+
+/// Auto-activation drops a candidate whose env key is missing before scoring and
+/// still activates the best-scoring ready candidate: one unconfigured capability
+/// never costs the session the capability it can use. Fails if the env filter at
+/// capability.rs:1072-1079 or the winner path at 1161-1176 changes.
+#[tokio::test]
+#[serial]
+#[serial_test::serial(embed_model)]
+async fn auto_activation_skips_an_env_gated_candidate_and_activates_the_ready_winner() {
+	let _registry = RegistryGuard;
+	let _env = EnvGuard::new(&["CAPTEST_AUTOFILTER_MISSING"]);
+	std::env::remove_var("CAPTEST_AUTOFILTER_MISSING");
+	let server = crate::mcp::runtime::fake_mcp_server::spawn_fake_mcp_server().await;
+	let _connected = ConnectedServerGuard("captest-autowin-srv".to_string());
+	let sb = CapSandbox::new("autowin");
+	sb.cap(
+		"captest-autowin",
+		"triggers = [\"inspect the postgres query plan for slow selects\"]\n",
+		&format!(
+			"[[mcp.servers]]\nname = \"captest-autowin-srv\"\ntype = \"http\"\nurl = \"{}\"\ntimeout_seconds = 10\ntools = []\n",
+			&*server
+		),
+	);
+	sb.cap(
+		"captest-autofilter",
+		"triggers = [\"inspect the postgres query plan for slow selects\"]\n",
+		"[[mcp.servers]]\nname = \"captest-autofilter-srv\"\ntype = \"builtin\"\ntimeout_seconds = 30\ntools = []\nenv = { API_KEY = \"{{ENV:CAPTEST_AUTOFILTER_MISSING}}\" }\n",
+	);
+	crate::mcp::runtime::dynamic::clear_all();
+	reset_registry();
+
+	let mut config = test_config();
+	// Direct mode, and a debug log level so the filter and winner logs evaluate
+	// their arguments.
+	config.mcp.code_mode = false;
+	config.log_level = crate::config::LogLevel::Debug;
+
+	let sid = format!("cap-autowin-{}", uuid::Uuid::new_v4());
+	let _session = SessionScopeGuard(sid.clone());
+	crate::session::context::set_session_config(&sid, &config);
+	crate::session::context::with_session_id(sid.clone(), async {
+		crate::embeddings::embed("warm up the embedding model")
+			.await
+			.expect("embedding model loads");
+
+		let activated =
+			auto_activate_capabilities_for_intent("please inspect the postgres query plan for slow selects", &config)
+				.await;
+
+		assert_eq!(activated, vec!["captest-autowin".to_string()]);
+		assert!(is_active("captest-autowin"));
+		assert!(
+			!is_active("captest-autofilter"),
+			"a candidate whose env key is missing is never activated"
+		);
+	})
+	.await;
+}
+
+/// `capability enable` registers and enables a capability-declared server the
+/// role does not run, and reports its tools. Fails if the fully-dynamic branch
+/// at capability.rs:600-608 stops registering the server.
+#[tokio::test]
+#[serial]
+async fn enable_brings_up_a_server_the_role_does_not_run() {
+	let _registry = RegistryGuard;
+	let server = crate::mcp::runtime::fake_mcp_server::spawn_fake_mcp_server().await;
+	let _connected = ConnectedServerGuard("captest-enable-srv".to_string());
+	let sb = CapSandbox::new("enabledyn");
+	sb.cap(
+		"captest-enable-dyn",
+		"triggers = [\"use the enable dyn cap\"]\n",
+		&format!(
+			"[[mcp.servers]]\nname = \"captest-enable-srv\"\ntype = \"http\"\nurl = \"{}\"\ntimeout_seconds = 10\ntools = [\"echo\"]\n",
+			&*server
+		),
+	);
+	crate::mcp::runtime::dynamic::clear_all();
+	reset_registry();
+	let config = test_config();
+
+	let result = execute_capability_command(
+		&cap_call(serde_json::json!({"action": "enable", "name": "captest-enable-dyn"})),
+		&config,
+	)
+	.await
+	.expect("dispatch");
+
+	assert!(!is_err(&result), "got: {}", text_of(&result));
+	assert!(is_active("captest-enable-dyn"));
+	assert!(
+		crate::mcp::client::is_connected("captest-enable-srv"),
+		"the capability-declared server is really connected"
+	);
+	assert!(
+		crate::mcp::runtime::dynamic::list_servers()
+			.iter()
+			.any(|(name, tools, enabled)| {
+				name == "captest-enable-srv" && *enabled && tools.iter().any(|tool| tool == "echo")
+			}),
+		"the server the capability declares is up with its tools"
+	);
+}
+
+/// Auto-activation fires only on a fresh user message: a session whose last
+/// message is a tool-loop turn activates nothing, and one whose last message is
+/// a user task activates the capability that matches it. Fails if the message
+/// gate at capability.rs:1002-1005 or the call at 1007 changes.
+#[tokio::test]
+#[serial]
+#[serial_test::serial(embed_model)]
+async fn auto_activation_fires_only_on_a_fresh_user_message() {
+	let _registry = RegistryGuard;
+	let sb = CapSandbox::new("msgfire");
+	sb.cap(
+		"captest-msgfire",
+		"triggers = [\"inspect the postgres query plan for slow selects\"]\n",
+		"[[mcp.servers]]\nname = \"captest-msgfire-srv\"\ntype = \"builtin\"\ntimeout_seconds = 30\ntools = []\n",
+	);
+	crate::mcp::runtime::dynamic::clear_all();
+	reset_registry();
+	let mut config = test_config();
+	config.mcp.servers.push(crate::config::McpServerConfig::builtin(
+		"captest-msgfire-srv",
+		30,
+		vec![],
+	));
+	let sid = format!("cap-msgfire-{}", uuid::Uuid::new_v4());
+	let _session = SessionScopeGuard(sid.clone());
+	crate::session::context::with_session_id(sid.clone(), async {
+		// A tool map of its own, so this test never rewrites the process map the
+		// other tests in the binary share.
+		crate::mcp::tool_map::isolate_session_tool_map(&sid);
+		crate::mcp::tool_map::initialize_tool_map(&config)
+			.await
+			.expect("init tool map");
+
+		// Scoring runs only once the embedding model is live.
+		crate::embeddings::embed("warm up the embedding model")
+			.await
+			.expect("embedding model loads");
+
+		let mut tool_loop_turn = crate::session::chat::session::ChatSession::for_tests(vec![crate::session::Message {
+			role: "assistant".into(),
+			content: "please inspect the postgres query plan for slow selects".into(),
+			..Default::default()
+		}]);
+		auto_activate_capabilities(&mut tool_loop_turn, &config).await;
+		assert!(
+			!is_active("captest-msgfire"),
+			"a tool-loop turn carries no user intent, so nothing activates"
+		);
+
+		let mut user_turn = crate::session::chat::session::ChatSession::for_tests(vec![crate::session::Message {
+			role: "user".into(),
+			content: "please inspect the postgres query plan for slow selects".into(),
+			..Default::default()
+		}]);
+		auto_activate_capabilities(&mut user_turn, &config).await;
+		assert!(
+			is_active("captest-msgfire"),
+			"a fresh user message activates the capability that matches it"
+		);
+	})
+	.await;
 }

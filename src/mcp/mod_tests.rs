@@ -112,6 +112,7 @@ fn extract_content_joins_text_blocks_and_skips_null_metadata() {
 		tool_name: "tool".to_string(),
 		tool_id: "id-1".to_string(),
 		script_calls: Vec::new(),
+		async_call: None,
 		result: call_result,
 	};
 	assert_eq!(result.extract_content(), "one\ntwo");
@@ -130,6 +131,7 @@ fn extract_content_replaces_mirrored_image_payloads_in_metadata() {
 		tool_name: "read_media_file".to_string(),
 		tool_id: "id-1".to_string(),
 		script_calls: Vec::new(),
+		async_call: None,
 		result: call_result,
 	};
 	let content = result.extract_content();
@@ -745,7 +747,7 @@ print("PORT={}".format(server.server_address[1]), flush=True)
 server.serve_forever()
 "#;
 
-async fn spawn_fake_http_server(tag: &str) -> (String, tokio::process::Child) {
+pub(super) async fn spawn_fake_http_server(tag: &str) -> (String, tokio::process::Child) {
 	let path = std::env::temp_dir().join(format!("octomind-test-mod-{tag}-{}.py", std::process::id()));
 	std::fs::write(&path, FAKE_HTTP_SERVER).expect("write fake server script");
 	let mut child = tokio::process::Command::new("python3")
@@ -799,6 +801,7 @@ fn extract_content_skips_non_text_blocks() {
 		tool_name: "tool".to_string(),
 		tool_id: "id-1".to_string(),
 		script_calls: Vec::new(),
+		async_call: None,
 		result: call_result,
 	};
 	assert_eq!(result.extract_content(), "only-text");
@@ -1068,6 +1071,7 @@ fn extract_images_preserves_mixed_and_image_only_payloads() {
 			tool_name: "screenshot".into(),
 			tool_id: "call-image".into(),
 			script_calls: Vec::new(),
+			async_call: None,
 			result: serde_json::from_value(json!({"content": blocks})).unwrap(),
 		};
 		assert_eq!(result.extract_content(), text.unwrap_or_default());
@@ -1100,7 +1104,7 @@ fn shell_granted_follows_the_server_tool_filter() {
 	assert!(granted(&["sh*"]), "prefix pattern covers shell");
 	assert!(granted(&["*"]));
 	assert!(!granted(&["view", "text_edit"]));
-	assert!(!granted(&["shell_jobs"]), "a longer name is not shell");
+	assert!(!granted(&["background_jobs"]), "a longer name is not shell");
 }
 
 #[serial]

@@ -20,6 +20,8 @@
 //! session.
 
 use super::*;
+use crate::directories::test_support::SharedDataDir;
+use crate::mcp::runtime::fake_mcp_server::{ConnectedServerGuard, SessionScopeGuard};
 use serial_test::serial;
 
 const SKILL_NAME: &str = "skilltest-widgets";
@@ -114,9 +116,9 @@ async fn test_skill_discovery_and_list() {
 
 		let found = find_all_skills_with_details();
 		assert!(
-			found.iter().any(|(meta, _)| meta.name == SKILL_NAME),
+			found.iter().any(|entry| entry.reference == SKILL_NAME),
 			"project skill not discovered: {:?}",
-			found.iter().map(|(m, _)| m.name.clone()).collect::<Vec<_>>()
+			found.iter().map(|entry| entry.reference.clone()).collect::<Vec<_>>()
 		);
 
 		let (meta, _, content) = find_skill_by_name_pub(SKILL_NAME).expect("skill resolvable by name");
@@ -140,6 +142,142 @@ async fn test_skill_discovery_and_list() {
 	})
 	.await;
 	crate::session::context::cleanup_session(&sid);
+}
+
+// Exercises the terminal command completer too, which only the `tui` build has.
+#[cfg(feature = "tui")]
+#[tokio::test]
+#[serial]
+async fn tap_skill_tool_list_use_and_resources_follow_namespace_ownership() {
+	use crate::session::chat::session::commands::{CommandOutput, CommandResult};
+	use crate::session::chat::session::ChatSession;
+	use crate::session::chat_helper::CommandCompleter;
+	use crate::session::context::{cleanup_session, has_active_skill, set_session_role, with_session_id};
+
+	let _env = crate::session::chat::test_support::ENV_LOCK.lock().await;
+	let _data = SharedDataDir::new();
+	let tap = crate::directories::get_octomind_data_dir()
+		.unwrap()
+		.join("taps/muvon/octomind-tap");
+	let owned = tap.join("agents/writer/skills/scoped-tap-notes");
+	let legacy = tap.join("skills/scoped-tap-legacy");
+	for (dir, name) in [(&owned, "scoped-tap-notes"), (&legacy, "scoped-tap-legacy")] {
+		std::fs::create_dir_all(dir.join("references")).unwrap();
+		std::fs::write(
+			dir.join("SKILL.md"),
+			format!("---\nname: {name}\ndescription: {name}\ndomains: *\n---\n\n{name} body\n"),
+		)
+		.unwrap();
+	}
+	std::fs::write(tap.join("agents/writer/draft.toml"), "").unwrap();
+	std::fs::write(owned.join("references/owned.md"), "owned resource").unwrap();
+	#[cfg(unix)] // Unix filesystem symlink fixture.
+	std::os::unix::fs::symlink(legacy.join("SKILL.md"), owned.join("references/foreign-link.md")).unwrap();
+
+	for (role, own) in [("writer:draft", true), ("developer", false)] {
+		let mut config = skill_config();
+		// The session's own skill completes by bare name, another namespace's by its
+		// reference; a bare name never completes to another namespace's skill.
+		let listed = if own {
+			"scoped-tap-notes"
+		} else {
+			"writer/scoped-tap-notes"
+		};
+		let typed = if own {
+			"/skill scoped-tap-"
+		} else {
+			"/skill writer/scoped-tap-"
+		};
+		let (_, suggestions) = CommandCompleter::new(&config, role).complete(typed, typed.len());
+		assert_eq!(
+			suggestions.iter().map(|s| s.replacement.as_str()).collect::<Vec<_>>(),
+			[listed],
+			"{role}"
+		);
+
+		let sid = format!("__skilltest_scoped_{own}");
+		set_session_role(&sid, role);
+		with_session_id(sid.clone(), async {
+			let mut session = ChatSession::for_tests(Vec::new());
+			let (_sender, cancelled) = tokio::sync::watch::channel(false);
+			let cmd = session
+				.process_command("/skill scoped-tap-*", &mut config, role, cancelled)
+				.await
+				.unwrap();
+			let CommandResult::HandledWithOutput(output) = cmd else {
+				panic!("expected slash output")
+			};
+			let CommandOutput::Skill { data } = *output else {
+				panic!("expected skill list")
+			};
+			assert_eq!(data["total"].as_u64(), Some(1), "{data}");
+			assert_eq!(data["skills"][0]["name"], listed);
+			assert_eq!(
+				data["skills"][0]["namespace"],
+				if own { serde_json::Value::Null } else { json!("writer") }
+			);
+
+			let list = execute_skill_tool(&skill_call(json!({"action": "list", "pattern": "scoped-tap-"})))
+				.await
+				.unwrap();
+			assert!(!list.is_error(), "{}", list.extract_content());
+			assert!(list.extract_content().contains(listed), "{}", list.extract_content());
+			assert!(!list.extract_content().contains("scoped-tap-legacy"));
+
+			for action in ["use", "use_silent"] {
+				let denied = execute_skill_tool(&skill_call(json!({"action": action, "name": "scoped-tap-legacy"})))
+					.await
+					.unwrap();
+				assert!(denied.is_error());
+			}
+
+			if !own {
+				assert!(
+					list.extract_content()
+						.contains("**writer/scoped-tap-notes** [writer · instructions only]"),
+					"{}",
+					list.extract_content()
+				);
+				// Another namespace's skill never loads by bare name: no implicit fallback.
+				for action in ["use", "use_silent", "use_manual_silent"] {
+					let denied = execute_skill_tool(&skill_call(json!({"action": action, "name": "scoped-tap-notes"})))
+						.await
+						.unwrap();
+					assert!(denied.is_error(), "{action}");
+				}
+				assert!(!has_active_skill(&sid, "scoped-tap-notes"));
+
+				// By its reference: instructions only, active under the reference with its owner.
+				let result = execute_skill_tool(&skill_call(
+					json!({"action": "use_manual_silent", "name": "writer/scoped-tap-notes"}),
+				))
+				.await
+				.unwrap();
+				assert!(!result.is_error(), "{}", result.extract_content());
+				assert!(has_active_skill(&sid, "writer/scoped-tap-notes"));
+				let content = take_silent_skill_content().expect("foreign skill was injected");
+				assert!(content.contains("<skill name=\"writer/scoped-tap-notes\" tap_namespace=\"writer\""));
+				assert!(content.contains("scoped-tap-notes body"));
+				assert!(
+					!content.contains("owned.md"),
+					"another namespace's skill brings no resource catalog"
+				);
+				assert!(!content.contains("foreign-link.md"));
+			} else {
+				let result =
+					execute_skill_tool(&skill_call(json!({"action": "use_silent", "name": "scoped-tap-notes"})))
+						.await
+						.unwrap();
+				assert!(!result.is_error(), "{}", result.extract_content());
+				let content = take_silent_skill_content().expect("own skill was injected");
+				assert!(content.contains("scoped-tap-notes body"));
+				assert!(content.contains("owned.md"));
+				assert!(!content.contains("foreign-link.md"));
+			}
+		})
+		.await;
+		cleanup_session(&sid);
+	}
 }
 
 #[tokio::test]
@@ -321,7 +459,7 @@ async fn test_skill_use_silent_round_trip() {
 		let content = take_silent_skill_content().expect("silent content stored");
 		assert_eq!(
 			content,
-			format!("<skill name=\"{SKILL_NAME}\" description=\"Testing widget skills end to end\">\n# Widget skill\n{INSTRUCTIONS_MARKER}: always widget carefully.\n\n</skill>")
+			format!("<skill name=\"{SKILL_NAME}\" source=\"local\" description=\"Testing widget skills end to end\">\n# Widget skill\n{INSTRUCTIONS_MARKER}: always widget carefully.\n\n</skill>")
 		);
 		// Taking is destructive — a second take returns None.
 		assert!(take_silent_skill_content().is_none());
@@ -455,31 +593,6 @@ async fn test_skill_use_and_forget_require_active_session() {
 		);
 	}
 }
-/// Point `OCTOMIND_DATA_DIR` at a tempdir so tap capability resolution sees
-/// only fixtures. Tests using it must be `#[serial]` (env is process-global).
-struct DataDirGuard {
-	previous: Option<std::ffi::OsString>,
-	_dir: tempfile::TempDir,
-}
-
-impl DataDirGuard {
-	fn new() -> Self {
-		let previous = std::env::var_os("OCTOMIND_DATA_DIR");
-		let dir = tempfile::tempdir().expect("tempdir");
-		std::env::set_var("OCTOMIND_DATA_DIR", dir.path());
-		Self { previous, _dir: dir }
-	}
-}
-
-impl Drop for DataDirGuard {
-	fn drop(&mut self) {
-		match self.previous.take() {
-			Some(v) => std::env::set_var("OCTOMIND_DATA_DIR", v),
-			None => std::env::remove_var("OCTOMIND_DATA_DIR"),
-		}
-	}
-}
-
 #[tokio::test]
 #[serial]
 async fn test_skill_use_warns_on_unavailable_allowed_tools() {
@@ -515,7 +628,7 @@ async fn test_skill_use_warns_on_unavailable_allowed_tools() {
 #[tokio::test]
 #[serial]
 async fn test_skill_use_loads_capability_with_config_level_server() {
-	let _guard = DataDirGuard::new();
+	let _guard = SharedDataDir::new();
 	let sid = "__skilltest_capload".to_string();
 
 	// A tap-provided capability whose server is ALSO a config-level server:
@@ -683,7 +796,7 @@ fn write_project_skill(workdir: &std::path::Path, name: &str, frontmatter: &str)
 #[tokio::test]
 #[serial]
 async fn test_find_skills_across_universal_and_plugin_sources() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _home = HomeGuard::new();
 	let sid = "__skilltest_multisource".to_string();
 
@@ -713,7 +826,7 @@ async fn test_find_skills_across_universal_and_plugin_sources() {
 		crate::session::context::set_session_workdir(&sid.to_string(), workdir.path().to_path_buf());
 		let names: Vec<String> = find_all_skills_with_details()
 			.into_iter()
-			.map(|(meta, _)| meta.name)
+			.map(|entry| entry.reference)
 			.collect();
 		for expected in ["skilltest-uni", "skilltest-plug"] {
 			assert!(
@@ -737,7 +850,7 @@ async fn test_find_skills_across_universal_and_plugin_sources() {
 #[tokio::test]
 #[serial]
 async fn test_skill_list_empty_reports_no_skills() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _home = HomeGuard::new();
 	let sid = "__skilltest_listempty".to_string();
 
@@ -751,7 +864,7 @@ async fn test_skill_list_empty_reports_no_skills() {
 		assert!(!is_err(&result), "list failed: {}", text_of(&result));
 		assert_eq!(
 			text_of(&result),
-			"No skills found. Add skills to your tap under skills/<name>/SKILL.md, or agents/<ns>/skills/<name>/SKILL.md for one agent namespace"
+			"No skills found. Add tap skills under agents/<namespace>/skills/<name>/SKILL.md for the owning agent namespace."
 		);
 	})
 	.await;
@@ -762,7 +875,7 @@ async fn test_skill_list_empty_reports_no_skills() {
 #[tokio::test]
 #[serial]
 async fn test_skill_use_env_gated_capability_skips_with_warning() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let sid = "__skilltest_envcap".to_string();
 
 	write_tap_capability(
@@ -806,7 +919,7 @@ async fn test_skill_use_env_gated_capability_skips_with_warning() {
 #[tokio::test]
 #[serial]
 async fn test_skill_use_refcounts_already_enabled_server() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let sid = "__skilltest_refcap".to_string();
 
 	write_tap_capability(
@@ -847,7 +960,7 @@ async fn test_skill_use_refcounts_already_enabled_server() {
 			text_of(&result)
 		);
 
-		// The skill now owns the server for forget-time offloading.
+		// The forget path can inspect the server but must not remove the independently enabled owner.
 		let owned = crate::session::context::take_skill_capability_servers(&sid, "skilltest-refcap-skill");
 		assert_eq!(owned, vec!["skilltest-refcap-srv".to_string()]);
 	})
@@ -859,7 +972,7 @@ async fn test_skill_use_refcounts_already_enabled_server() {
 #[tokio::test]
 #[serial]
 async fn test_skill_use_capability_enable_failures_fail_open() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let sid = "__skilltest_capfail".to_string();
 
 	// Empty command: registration itself is rejected.
@@ -917,7 +1030,7 @@ async fn test_skill_use_capability_enable_failures_fail_open() {
 #[tokio::test]
 #[serial]
 async fn test_skill_use_plugin_servers_fail_open() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _home = HomeGuard::new();
 	let sid = "__skilltest_plugfail".to_string();
 
@@ -981,7 +1094,7 @@ async fn test_skill_use_plugin_servers_fail_open() {
 #[tokio::test]
 #[serial]
 async fn test_skill_use_appends_resource_catalog() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _home = HomeGuard::new();
 	let sid = "__skilltest_resources".to_string();
 
@@ -1028,7 +1141,7 @@ async fn test_skill_use_appends_resource_catalog() {
 #[tokio::test]
 #[serial]
 async fn test_skill_forget_offload_failure_still_reports() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let _home = HomeGuard::new();
 	let sid = "__skilltest_ghostoffload".to_string();
 
@@ -1100,7 +1213,7 @@ const GRANT_TAP_ON_ORCHESTRATION: &str = "[[mcp.servers]]\nname = \"orchestratio
 #[tokio::test]
 #[serial]
 async fn test_skill_use_installs_capability_deps() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let sid = "__skilltest_capdeps".to_string();
 	let marker_dir = tempfile::tempdir().expect("marker dir");
 	let marker = marker_dir.path().join("installed");
@@ -1139,7 +1252,7 @@ async fn test_skill_use_installs_capability_deps() {
 #[tokio::test]
 #[serial]
 async fn test_skill_use_capability_install_failure_fails_open() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let sid = "__skilltest_capdepsfail".to_string();
 
 	write_tap_capability("skilltest-baddep", "[deps]\nrequire = [\"skilltest/broken\"]\n");
@@ -1180,7 +1293,7 @@ async fn test_skill_use_capability_install_failure_fails_open() {
 #[tokio::test]
 #[serial]
 async fn test_skill_use_grants_capability_tools_on_role_server() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let sid = "__skilltest_capgrant".to_string();
 	write_tap_capability("skilltest-grantcap", GRANT_TAP_ON_ORCHESTRATION);
 
@@ -1191,6 +1304,7 @@ async fn test_skill_use_grants_capability_tools_on_role_server() {
 		"description: Role-server grant fixture\ncapabilities: skilltest-grantcap\n",
 	);
 	let config = restricted_orchestration_config();
+	crate::mcp::tool_map::isolate_session_tool_map(&sid);
 
 	crate::session::context::with_session_id(sid.clone(), async {
 		crate::session::context::set_session_workdir(&sid.to_string(), workdir.path().to_path_buf());
@@ -1236,7 +1350,7 @@ async fn test_skill_use_grants_capability_tools_on_role_server() {
 #[tokio::test]
 #[serial]
 async fn test_skill_forget_keeps_tool_an_active_capability_grants() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let sid = "__skilltest_capgrantshared".to_string();
 	write_tap_capability("skilltest-grantcap", GRANT_TAP_ON_ORCHESTRATION);
 
@@ -1247,6 +1361,7 @@ async fn test_skill_forget_keeps_tool_an_active_capability_grants() {
 		"description: Role-server grant fixture\ncapabilities: skilltest-grantcap\n",
 	);
 	let config = restricted_orchestration_config();
+	crate::mcp::tool_map::isolate_session_tool_map(&sid);
 
 	crate::session::context::with_session_id(sid.clone(), async {
 		crate::session::context::set_session_workdir(&sid.to_string(), workdir.path().to_path_buf());
@@ -1285,7 +1400,7 @@ async fn test_skill_forget_keeps_tool_an_active_capability_grants() {
 #[tokio::test]
 #[serial]
 async fn test_session_cleanup_drops_skill_tool_grants() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let sid = "__skilltest_capgrantcleanup".to_string();
 	write_tap_capability("skilltest-grantcap", GRANT_TAP_ON_ORCHESTRATION);
 
@@ -1296,6 +1411,7 @@ async fn test_session_cleanup_drops_skill_tool_grants() {
 		"description: Role-server grant fixture\ncapabilities: skilltest-grantcap\n",
 	);
 	let config = restricted_orchestration_config();
+	crate::mcp::tool_map::isolate_session_tool_map(&sid);
 
 	crate::session::context::with_session_id(sid.clone(), async {
 		crate::session::context::set_session_workdir(&sid.to_string(), workdir.path().to_path_buf());
@@ -1329,7 +1445,7 @@ fn stub_server_capability(server_name: &str, allowed_tool: &str) -> String {
 #[tokio::test]
 #[serial]
 async fn test_skill_use_applies_capability_tool_filter_to_new_server() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let sid = "__skilltest_capfilter".to_string();
 	write_tap_capability(
 		"skilltest-stub-open",
@@ -1385,7 +1501,7 @@ async fn test_skill_use_applies_capability_tool_filter_to_new_server() {
 #[tokio::test]
 #[serial]
 async fn test_skill_use_capabilities_sharing_a_server_add_up_their_tools() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let sid = "__skilltest_capshared".to_string();
 	let server = "skilltest-stub-shared-srv";
 	write_tap_capability("skilltest-shared-none", &stub_server_capability(server, "not_echo"));
@@ -1441,4 +1557,668 @@ async fn test_skill_use_capabilities_sharing_a_server_add_up_their_tools() {
 	.await;
 
 	crate::session::context::cleanup_session(&sid);
+}
+
+// ---------------------------------------------------------------------------
+// Another namespace's tap skill: listed by reference, loaded as instructions only
+// ---------------------------------------------------------------------------
+
+/// The default tap's on-disk directory inside the current data dir.
+/// `get_taps()` never clones — creating the directory is enough, no network.
+#[cfg(feature = "tui")]
+fn default_tap_dir() -> std::path::PathBuf {
+	crate::directories::get_octomind_data_dir()
+		.expect("data dir")
+		.join("taps")
+		.join("muvon")
+		.join("octomind-tap")
+}
+
+/// A tap skill owned by `owner` under `tap_root`: the agent manifest that makes
+/// `owner` a namespace plus `agents/<owner>/skills/<name>/SKILL.md`.
+fn install_tap_skill(
+	tap_root: &std::path::Path,
+	owner: &str,
+	name: &str,
+	frontmatter_extra: &str,
+	body: &str,
+) -> std::path::PathBuf {
+	let agent = tap_root.join("agents").join(owner);
+	std::fs::create_dir_all(&agent).expect("agent dir");
+	std::fs::write(agent.join("default.toml"), "# Title: T\n# Description: D\n").expect("manifest");
+	let skill_dir = agent.join("skills").join(name);
+	std::fs::create_dir_all(&skill_dir).expect("skill dir");
+	std::fs::write(
+		skill_dir.join("SKILL.md"),
+		format!("---\nname: {name}\ndescription: {name} skill\n{frontmatter_extra}---\n\n{body}\n"),
+	)
+	.expect("SKILL.md");
+	skill_dir
+}
+
+#[cfg(feature = "tui")]
+async fn skill_action(action: &str, name: &str) -> McpToolResult {
+	execute_skill_tool(&skill_call(serde_json::json!({"action": action, "name": name})))
+		.await
+		.expect("dispatch")
+}
+
+#[cfg(feature = "tui")]
+async fn skill_list(pattern: &str) -> String {
+	let result = execute_skill_tool(&skill_call(serde_json::json!({"action": "list", "pattern": pattern})))
+		.await
+		.expect("list dispatches");
+	assert!(!result.is_error(), "{}", result.extract_content());
+	result.extract_content()
+}
+
+/// Run `/skill <arg>` as the developer role and return the typed output's data.
+#[cfg(feature = "tui")]
+async fn command_skill(
+	session: &mut crate::session::chat::session::ChatSession,
+	config: &mut crate::config::Config,
+	arg: &str,
+) -> serde_json::Value {
+	use crate::session::chat::session::commands::{CommandOutput, CommandResult};
+	let (_sender, cancelled) = tokio::sync::watch::channel(false);
+	let result = session
+		.process_command(&format!("/skill {arg}"), config, "developer", cancelled)
+		.await
+		.expect("command");
+	let CommandResult::HandledWithOutput(output) = result else {
+		panic!("expected handled output")
+	};
+	let CommandOutput::Skill { data } = *output else {
+		panic!("expected skill output")
+	};
+	data
+}
+
+// Exercises the terminal command completer too, which only the `tui` build has.
+#[cfg(feature = "tui")]
+#[tokio::test]
+#[serial]
+async fn foreign_tap_skills_list_load_and_forget_by_reference_in_both_surfaces() {
+	use crate::session::chat::session::ChatSession;
+	use crate::session::chat_helper::CommandCompleter;
+	use crate::session::context::{
+		active_tap_skills, cleanup_session, has_active_skill, set_session_role, with_session_id,
+	};
+
+	let _env = crate::session::chat::test_support::ENV_LOCK.lock().await;
+	let _data = SharedDataDir::new();
+	let _home = HomeGuard::new();
+	let data_dir = crate::directories::get_octomind_data_dir().expect("data dir");
+	let tap = default_tap_dir();
+
+	// A capability the foreign skill declares: loading it would register its server.
+	write_tap_capability(
+		"skilltest-xcap",
+		"[[mcp.servers]]\nname = \"skilltest-xcap-srv\"\ntype = \"builtin\"\ntimeout_seconds = 30\ntools = []\n",
+	);
+	let writer_skill = install_tap_skill(
+		&tap,
+		"writer",
+		"skilltest-xnotes",
+		"capabilities: skilltest-xcap\n",
+		"WRITER-NOTES",
+	);
+	std::fs::create_dir_all(writer_skill.join("scripts")).expect("scripts dir");
+	std::fs::write(writer_skill.join("scripts").join("hello.sh"), "#!/bin/sh\necho hi\n").expect("script");
+	std::fs::write(writer_skill.join("validate"), "#!/bin/sh\nexit 1\n").expect("validate");
+	// A same-name skill in a second foreign namespace and in the session's own.
+	install_tap_skill(&tap, "reviewer", "skilltest-xnotes", "", "REVIEWER-NOTES");
+	install_tap_skill(&tap, "developer", "skilltest-xnotes", "", "DEV-NOTES");
+	// The same namespace and name in two taps: the user tap is listed first and wins.
+	let alt_tap = data_dir.join("taps").join("acme").join("octomind-alt");
+	install_tap_skill(&alt_tap, "writer", "skilltest-xfirst", "", "ACME-FIRST");
+	install_tap_skill(&tap, "writer", "skilltest-xfirst", "", "BUILTIN-FIRST");
+	std::fs::write(
+		data_dir.join("taps.toml"),
+		format!(
+			"[[taps]]\nname = \"acme/alt\"\nlocal_path = {}\n",
+			toml::Value::String(alt_tap.to_string_lossy().into_owned())
+		),
+	)
+	.expect("taps.toml");
+
+	let mut config = skill_config();
+	let sid = "__skilltest_foreign_refs".to_string();
+	set_session_role(&sid, "developer");
+	with_session_id(sid.clone(), async {
+		crate::session::inbox::init_inbox_for_session();
+		// Listing: the own namesake bare, every foreign skill under its own identity.
+		let entries = find_all_skills_with_details();
+		let entry = |reference: &str| {
+			entries
+				.iter()
+				.find(|entry| entry.reference == reference)
+				.unwrap_or_else(|| {
+					panic!(
+						"{reference} missing: {:?}",
+						entries.iter().map(|e| &e.reference).collect::<Vec<_>>()
+					)
+				})
+		};
+		assert_eq!(entry("skilltest-xnotes").foreign_namespace(), None);
+		assert_eq!(entry("writer/skilltest-xnotes").foreign_namespace(), Some("writer"));
+		assert_eq!(entry("reviewer/skilltest-xnotes").foreign_namespace(), Some("reviewer"));
+		assert_eq!(
+			entries
+				.iter()
+				.filter(|entry| entry.reference.ends_with("/skilltest-xfirst"))
+				.count(),
+			1,
+			"one identity per namespace and name"
+		);
+
+		// Bare lookup precedence is untouched: the own namesake wins, a reference is not a path.
+		assert!(find_skill_by_name_pub("skilltest-xnotes")
+			.expect("own namesake")
+			.2
+			.contains("DEV-NOTES"));
+		assert!(find_skill_by_name_pub("writer/skilltest-xnotes").is_none());
+
+		// skill(action=list): the reference, its namespace, instructions only.
+		let list = skill_list("skilltest-xnotes").await;
+		assert!(list.contains("**skilltest-xnotes**"), "{list}");
+		assert!(
+			list.contains("**writer/skilltest-xnotes** [writer · instructions only]"),
+			"{list}"
+		);
+		assert!(
+			list.contains("**reviewer/skilltest-xnotes** [reviewer · instructions only]"),
+			"{list}"
+		);
+
+		// use by reference (the model's path): instructions only, active under the
+		// reference with its real owner. No capability, server or script is touched.
+		let used = skill_action("use", "writer/skilltest-xnotes").await;
+		assert!(!used.is_error(), "{}", used.extract_content());
+		let used_text = text_of(&used);
+		assert!(
+			used_text.contains("Skill 'writer/skilltest-xnotes' is now active."),
+			"{used_text}"
+		);
+		assert!(used_text.contains("instructions only"), "{used_text}");
+		assert!(!used_text.contains("Loaded capability"), "{used_text}");
+		assert!(!used_text.contains("missing tools"), "{used_text}");
+		assert!(crate::session::context::get_dynamic_server_for_session(&sid, "skilltest-xcap-srv").is_none());
+		assert_eq!(
+			active_tap_skills(&sid),
+			vec![("writer/skilltest-xnotes".to_string(), "writer".to_string())]
+		);
+		let queued = crate::session::inbox::try_pop_inbox_message().expect("queued for injection");
+		assert!(queued
+			.content
+			.contains("<skill name=\"writer/skilltest-xnotes\" tap_namespace=\"writer\""));
+		assert!(queued.content.contains("WRITER-NOTES"));
+		assert!(
+			!queued.content.contains("hello.sh"),
+			"no resource catalog for another namespace's skill"
+		);
+		assert!(
+			crate::session::inbox::try_pop_inbox_message().is_none(),
+			"one injection"
+		);
+
+		// The reference is the identity: again is already-active, the bare name is the own skill.
+		assert!(text_of(&skill_action("use", "writer/skilltest-xnotes").await).contains("is already active"));
+		skill_action("use", "skilltest-xnotes").await;
+		let own_queued = crate::session::inbox::try_pop_inbox_message().expect("own skill queued");
+		assert!(own_queued.content.contains("DEV-NOTES"));
+		let list = skill_list("skilltest-xnotes").await;
+		assert!(list.contains("**skilltest-xnotes** ✓ [active]"), "{list}");
+		assert!(
+			list.contains("**writer/skilltest-xnotes** ✓ [active] [writer · instructions only]"),
+			"{list}"
+		);
+
+		// forget by reference leaves the namesake alone; it is never an alias of them.
+		let not_active = skill_action("forget", "reviewer/skilltest-xnotes").await;
+		assert!(not_active.is_error(), "{}", not_active.extract_content());
+		let forgot = skill_action("forget", "writer/skilltest-xnotes").await;
+		assert!(!forgot.is_error(), "{}", forgot.extract_content());
+		assert!(!has_active_skill(&sid, "writer/skilltest-xnotes"));
+		assert!(has_active_skill(&sid, "skilltest-xnotes"));
+
+		// First tap wins for the same namespace and name.
+		skill_action("use", "writer/skilltest-xfirst").await;
+		let first = crate::session::inbox::try_pop_inbox_message().expect("queued");
+		assert!(first.content.contains("ACME-FIRST"), "{}", first.content);
+		assert!(!first.content.contains("BUILTIN-FIRST"));
+		skill_action("forget", "writer/skilltest-xfirst").await;
+
+		// A reference is two validated names, never a path.
+		for bad in [
+			"../skilltest-xnotes",
+			"writer/../skilltest-xnotes",
+			"writer/",
+			"/skilltest-xnotes",
+			"writer/skilltest-xnotes/extra",
+			"Writer/skilltest-xnotes",
+			"writer/./skilltest-xnotes",
+		] {
+			for action in ["use", "use_manual_silent", "forget"] {
+				let denied = skill_action(action, bad).await;
+				assert!(denied.is_error(), "{action} {bad}: {}", denied.extract_content());
+			}
+		}
+
+		// Preloads keep the bare lookup: a reference is not found there.
+		let preload = skill_action("use_silent", "reviewer/skilltest-xnotes").await;
+		assert!(preload.is_error(), "{}", preload.extract_content());
+		assert!(!has_active_skill(&sid, "reviewer/skilltest-xnotes"));
+
+		// Completion offers the references next to the bare names.
+		let completion = "/skill writer/skilltest-x";
+		let (_, suggestions) = CommandCompleter::new(&config, "developer").complete(completion, completion.len());
+		for expected in ["writer/skilltest-xnotes", "writer/skilltest-xfirst"] {
+			assert!(suggestions.iter().any(|s| s.replacement == expected), "{suggestions:?}");
+		}
+		let completion = "/skill skilltest-xno";
+		let (_, suggestions) = CommandCompleter::new(&config, "developer").complete(completion, completion.len());
+		assert_eq!(
+			suggestions.iter().map(|s| s.replacement.as_str()).collect::<Vec<_>>(),
+			["skilltest-xnotes"]
+		);
+
+		// /skill toggles by reference, then forgets by it.
+		let mut session = ChatSession::for_tests(Vec::new());
+		let data = command_skill(&mut session, &mut config, "writer/skilltest-xnotes").await;
+		assert_eq!(data["subcommand"], "use", "{data}");
+		assert_eq!(data["name"], "writer/skilltest-xnotes");
+		let injected = &session.session.messages.last().expect("injected").content;
+		assert!(injected.contains("<skill name=\"writer/skilltest-xnotes\" tap_namespace=\"writer\""));
+		assert!(injected.contains("WRITER-NOTES"));
+		assert!(!injected.contains("hello.sh"));
+		let data = command_skill(&mut session, &mut config, "writer/skilltest-xnotes").await;
+		assert_eq!(data["subcommand"], "forget", "{data}");
+		assert!(!has_active_skill(&sid, "writer/skilltest-xnotes"));
+		assert!(has_active_skill(&sid, "skilltest-xnotes"));
+
+		// The own skill answers to its qualified alias and stays active under its bare name.
+		let data = command_skill(&mut session, &mut config, "developer/skilltest-xnotes").await;
+		assert_eq!(data["subcommand"], "forget", "{data}");
+		assert_eq!(data["name"], "skilltest-xnotes");
+		let data = command_skill(&mut session, &mut config, "developer/skilltest-xnotes").await;
+		assert_eq!(data["subcommand"], "use", "{data}");
+		assert_eq!(data["name"], "skilltest-xnotes");
+		assert!(has_active_skill(&sid, "skilltest-xnotes"));
+		assert!(!has_active_skill(&sid, "developer/skilltest-xnotes"));
+
+		let data = command_skill(&mut session, &mut config, "writer/no-such-skill").await;
+		assert_eq!(data["subcommand"], "error", "{data}");
+		assert!(data["message"].as_str().expect("message").contains("not found"));
+
+		// The /skill list shows every identity and the namespace it comes from; a
+		// foreign entry offers no scripts even when the skill directory has them.
+		let data = command_skill(&mut session, &mut config, "*skilltest-xnotes*").await;
+		assert_eq!(data["total"], 3, "{data}");
+		let listed: Vec<(String, serde_json::Value, serde_json::Value)> = data["skills"]
+			.as_array()
+			.expect("skills array")
+			.iter()
+			.map(|skill| {
+				(
+					skill["name"].as_str().expect("name").to_string(),
+					skill["namespace"].clone(),
+					skill["scripts"].clone(),
+				)
+			})
+			.collect();
+		assert_eq!(
+			listed,
+			vec![
+				("skilltest-xnotes".to_string(), serde_json::Value::Null, json!([])),
+				("reviewer/skilltest-xnotes".to_string(), json!("reviewer"), json!([])),
+				("writer/skilltest-xnotes".to_string(), json!("writer"), json!([])),
+			]
+		);
+	})
+	.await;
+	cleanup_session(&sid);
+}
+
+// ---------------------------------------------------------------------------
+// tap_routing_texts: the skill texts the tap routing rescue ranks
+// ---------------------------------------------------------------------------
+
+use crate::agent::taps::Tap;
+
+fn routing_tap(name: &str) -> Tap {
+	Tap {
+		name: name.to_string(),
+		local_path: None,
+	}
+}
+
+#[test]
+#[serial]
+fn tap_routing_texts_join_frontmatter_title_and_description() {
+	let _data = SharedDataDir::new();
+	let tap = routing_tap("acme/alt");
+	let root = tap.local_dir().expect("local dir");
+	install_tap_skill(&root, "developer", "skilltest-titled", "title: Titled Skill\n", "BODY");
+	install_tap_skill(
+		&root,
+		"developer",
+		"skilltest-quoted",
+		"title: 'Quoted Title'\n",
+		"BODY",
+	);
+	// A title only in the body, an empty one, or none at all: no candidate.
+	install_tap_skill(
+		&root,
+		"developer",
+		"skilltest-body",
+		"",
+		"title: Body Title\n# Body Heading\n",
+	);
+	install_tap_skill(&root, "developer", "skilltest-empty", "title:   \n", "BODY");
+	install_tap_skill(&root, "developer", "skilltest-untitled", "", "BODY");
+	// A title without a description is a candidate; no separator is left dangling.
+	let bare = install_tap_skill(&root, "developer", "skilltest-bare", "", "");
+	std::fs::write(
+		bare.join("SKILL.md"),
+		"---\nname: skilltest-bare\ndescription:\ntitle: Bare Title\n---\n",
+	)
+	.expect("SKILL.md");
+
+	let taps = [tap];
+	assert_eq!(
+		tap_routing_texts(&taps, "developer"),
+		[
+			"Bare Title",
+			"Quoted Title. skilltest-quoted skill",
+			"Titled Skill. skilltest-titled skill"
+		]
+	);
+	// The namespace is the caller's: another one owns none of these skills.
+	assert!(tap_routing_texts(&taps, "reviewer").is_empty());
+}
+
+#[test]
+#[serial]
+fn tap_routing_texts_follow_tap_order_and_path_ownership() {
+	let _data = SharedDataDir::new();
+	let user_tap = routing_tap("acme/alt");
+	let built_in = routing_tap("muvon/tap");
+	let user_root = user_tap.local_dir().expect("local dir");
+	let built_in_root = built_in.local_dir().expect("local dir");
+	// The same bare name in two taps: the first tap's skill wins it, titled or not.
+	install_tap_skill(&user_root, "developer", "skilltest-clash", "", "USER");
+	install_tap_skill(
+		&built_in_root,
+		"developer",
+		"skilltest-clash",
+		"title: Built-in Title\n",
+		"BUILTIN",
+	);
+	install_tap_skill(
+		&built_in_root,
+		"developer",
+		"skilltest-owned",
+		"title: Owned Title\n",
+		"BODY",
+	);
+	// Another namespace's skill and the tap-wide shared directory own nothing here.
+	install_tap_skill(
+		&built_in_root,
+		"writer",
+		"skilltest-foreign",
+		"title: Foreign Title\n",
+		"BODY",
+	);
+	let shared = built_in_root.join("skills").join("skilltest-shared");
+	std::fs::create_dir_all(&shared).expect("shared dir");
+	std::fs::write(
+		shared.join("SKILL.md"),
+		"---\nname: skilltest-shared\ndescription: shared skill\ntitle: Shared Title\n---\n",
+	)
+	.expect("SKILL.md");
+	// A name that differs from its directory is not a valid skill.
+	let mismatched = install_tap_skill(
+		&built_in_root,
+		"developer",
+		"skilltest-mismatch",
+		"title: Mismatch\n",
+		"",
+	);
+	std::fs::write(
+		mismatched.join("SKILL.md"),
+		"---\nname: other-name\ndescription: d\ntitle: Mismatch\n---\n",
+	)
+	.expect("SKILL.md");
+	// An invalid entry claims nothing: a valid namesake in a later tap wins the name.
+	install_tap_skill(
+		&user_root,
+		"developer",
+		"skilltest-mismatch",
+		"title: Valid Namesake\n",
+		"",
+	);
+
+	assert_eq!(
+		tap_routing_texts(&[user_tap.clone(), built_in.clone()], "developer"),
+		[
+			"Valid Namesake. skilltest-mismatch skill",
+			"Owned Title. skilltest-owned skill"
+		],
+		"the untitled user skill claims its name; the built-in namesake does not stand in"
+	);
+	assert_eq!(
+		tap_routing_texts(&[built_in.clone(), user_tap], "developer"),
+		[
+			"Built-in Title. skilltest-clash skill",
+			"Owned Title. skilltest-owned skill",
+			"Valid Namesake. skilltest-mismatch skill"
+		]
+	);
+	assert_eq!(
+		tap_routing_texts(&[built_in], "writer"),
+		["Foreign Title. skilltest-foreign skill"]
+	);
+}
+
+// ---------------------------------------------------------------------------
+// Remote (MCP) skills, and the servers a plugin skill brings in.
+// ---------------------------------------------------------------------------
+
+/// A skill the plugin declares in its mcp.json comes up with the skill, and the
+/// result says which servers it loaded. Fails if `execute_use` stops loading the
+/// plugin servers (skill.rs:1675-1700).
+#[tokio::test]
+#[serial]
+async fn a_plugin_skill_loads_the_servers_its_plugin_declares() {
+	let _data = SharedDataDir::new();
+	let server = crate::mcp::runtime::fake_mcp_server::spawn_fake_mcp_server().await;
+	let _connected = ConnectedServerGuard("plug3-srv".to_string());
+	let sid = "__skilltest_plugok".to_string();
+	let _session = SessionScopeGuard(sid.clone());
+
+	let workdir = tempfile::tempdir().expect("workdir");
+	let plugin_root = workdir.path().join(".agents").join("plugins").join("plug3");
+	std::fs::create_dir_all(plugin_root.join("skills").join("skilltest-plugok")).expect("dirs");
+	std::fs::write(
+		plugin_root.join("plugin.json"),
+		serde_json::json!({
+			"$schema": crate::mcp::runtime::plugin::PLUGIN_SCHEMA,
+			"name": "plug3"
+		})
+		.to_string(),
+	)
+	.expect("plugin.json");
+	std::fs::write(
+		plugin_root.join("skills").join("skilltest-plugok").join("SKILL.md"),
+		"---\nname: skilltest-plugok\ndescription: Plugin server fixture\n---\n\nPLUGOK-BODY\n",
+	)
+	.expect("SKILL.md");
+	std::fs::write(
+		plugin_root.join("mcp.json"),
+		serde_json::json!({
+			"$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+			"mcpServers": {
+				"plug3-srv": {"type": "streamable-http", "url": server.to_string()}
+			}
+		})
+		.to_string(),
+	)
+	.expect("mcp.json");
+
+	crate::session::context::with_session_id(sid.clone(), async {
+		crate::session::context::set_session_workdir(&sid, workdir.path().to_path_buf());
+
+		let result = execute_skill_tool(&skill_call(
+			serde_json::json!({"action": "use", "name": "skilltest-plugok"}),
+		))
+		.await
+		.expect("dispatch");
+
+		assert!(!is_err(&result), "use must succeed: {}", text_of(&result));
+		let text = text_of(&result);
+		assert!(
+			text.contains("Loaded plugin") && text.contains("(servers: plug3-srv)"),
+			"the servers the plugin declares are reported as loaded: {text}"
+		);
+		assert!(crate::session::context::has_active_skill(&sid, "skilltest-plugok"));
+	})
+	.await;
+}
+
+/// An authored role has a fixed set of tools, so a skill capability grants it
+/// nothing on the server the role already runs. Fails if the authored-role gate
+/// at skill.rs:1362-1364 is removed.
+#[tokio::test]
+async fn an_authored_role_gets_no_capability_grant_on_the_server_it_runs() {
+	// Nothing connects this server and nothing serialises the test: the
+	// authored-role gate answers before any grant is computed.
+	let role_server =
+		crate::config::McpServerConfig::http("skilltest-authored-srv", "http://127.0.0.1:1", 10, vec!["echo".into()]);
+
+	let mut config = skill_config();
+	config.mcp.servers = vec![role_server.clone()];
+	config.authored_grants = Some(
+		[(
+			"skilltest-authored-cap".to_string(),
+			"skilltest-authored-srv".to_string(),
+		)]
+		.into(),
+	);
+
+	let granted = grant_on_role_server(&role_server, &["skilltest-authored-srv:echo".to_string()], &config).await;
+
+	assert!(
+		granted.is_empty(),
+		"an authored role never gains a tool from a skill capability: {granted:?}"
+	);
+}
+
+/// A skill an MCP skills server serves is listed under its server-qualified
+/// reference and marked `[MCP]`, so the agent can tell it from a local skill.
+/// Fails if `execute_list` stops chaining the remote entries (skill.rs:1256-1262)
+/// or stops marking them (1325).
+#[tokio::test]
+#[serial]
+async fn a_skills_server_skill_is_listed_under_its_server_qualified_reference() {
+	let _data = SharedDataDir::new();
+	// The list shows local skills first, one page at a time: skills installed under
+	// the real HOME would push the remote entry off the first page.
+	let _home = HomeGuard::new();
+	let server = crate::mcp::runtime::fake_mcp_server::spawn_fake_skills_mcp_server().await;
+	let _connected = ConnectedServerGuard("skilltest-remote-srv".to_string());
+	let sid = "__skilltest_remote_list".to_string();
+	let _session = SessionScopeGuard(sid.clone());
+	let config = skill_config();
+
+	crate::session::context::with_session_id(sid.clone(), async {
+		crate::mcp::runtime::dynamic::register_server(crate::config::McpServerConfig::http(
+			"skilltest-remote-srv",
+			&server,
+			10,
+			vec![],
+		))
+		.expect("register the skills server");
+		crate::mcp::runtime::dynamic::enable_server("skilltest-remote-srv", None, &config)
+			.await
+			.expect("connect the skills server");
+
+		let result = execute_skill_tool(&skill_call(serde_json::json!({"action": "list"})))
+			.await
+			.expect("dispatch");
+
+		assert!(!is_err(&result), "got: {}", text_of(&result));
+		let text = text_of(&result);
+		assert!(
+			text.contains("skilltest-remote-srv:skill://fake/fake-remote-skill/SKILL.md"),
+			"the remote skill is listed under its server-qualified reference: {text}"
+		);
+		assert!(text.contains("[MCP]"), "and marked as an MCP skill: {text}");
+	})
+	.await;
+}
+
+/// A skills server that cannot list its skills makes `skill list` an error
+/// value: the agent is never left believing the server has no skills. Fails if
+/// `execute_list` stops surfacing the failure (skill.rs:1243-1252).
+#[tokio::test]
+#[serial]
+async fn a_skills_server_that_cannot_list_its_skills_makes_the_list_an_error() {
+	let _data = SharedDataDir::new();
+	let server = crate::mcp::runtime::fake_mcp_server::spawn_failing_skills_mcp_server().await;
+	let _connected = ConnectedServerGuard("skilltest-broken-srv".to_string());
+	let sid = "__skilltest_remote_broken".to_string();
+	let _session = SessionScopeGuard(sid.clone());
+	let config = skill_config();
+
+	crate::session::context::with_session_id(sid.clone(), async {
+		crate::mcp::runtime::dynamic::register_server(crate::config::McpServerConfig::http(
+			"skilltest-broken-srv",
+			&server,
+			10,
+			vec![],
+		))
+		.expect("register the skills server");
+		crate::mcp::runtime::dynamic::enable_server("skilltest-broken-srv", None, &config)
+			.await
+			.expect("connect the skills server");
+
+		let result = execute_skill_tool(&skill_call(serde_json::json!({"action": "list"})))
+			.await
+			.expect("dispatch");
+
+		assert!(is_err(&result), "got: {}", text_of(&result));
+		assert!(
+			text_of(&result).contains("skills/list"),
+			"the failure names the call that failed: {}",
+			text_of(&result)
+		);
+	})
+	.await;
+}
+
+/// A remote skill reference that cannot be loaded is an error value, and the
+/// refusal says how to name a remote skill. Fails if `execute_use` stops routing
+/// a `skill://` reference to the remote loader (skill.rs:1516-1522).
+#[tokio::test]
+#[serial]
+async fn a_remote_skill_reference_that_cannot_be_loaded_is_an_error() {
+	let sid = "__skilltest_remote_use".to_string();
+	let _session = SessionScopeGuard(sid.clone());
+
+	crate::session::context::with_session_id(sid.clone(), async {
+		let result = execute_skill_tool(&skill_call(
+			serde_json::json!({"action": "use", "name": "skill://nope/SKILL.md"}),
+		))
+		.await
+		.expect("dispatch");
+
+		assert!(is_err(&result), "got: {}", text_of(&result));
+		assert!(
+			text_of(&result).contains("server-qualified MCP skill reference"),
+			"the refusal tells the agent how to name a remote skill: {}",
+			text_of(&result)
+		);
+	})
+	.await;
 }

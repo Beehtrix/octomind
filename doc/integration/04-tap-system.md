@@ -106,15 +106,12 @@ agents/
     skills/
       skill-name/
         SKILL.md         # Owned skill, applies to the whole namespace
+        scripts/         # Executable scripts
+        references/      # Documentation files
+        assets/          # Static files
 deps/
   org/
     tool.sh              # Dependency install script (idempotent)
-skills/
-  skill-name/
-    SKILL.md             # Shared skill instructions
-    scripts/             # Executable scripts
-    references/          # Documentation files
-    assets/              # Static files
 capabilities/
   capability-name/
     config.toml          # REQUIRED: triggers = [...] (drives auto-activation); optional domains = [...]
@@ -129,11 +126,10 @@ plugins/
 Each directory under `agents/` is a **namespace**. Its `default.toml` is the **base agent** of the namespace, with the
 tag `<namespace>`. Every other `<variant>.toml` is a **variant**, with the tag `<namespace>:<variant>`. The tag
 `<namespace>:default` is the base agent, and its canonical form is `<namespace>`. A namespace may hold variants and no
-`default.toml`. A skill under `agents/<namespace>/skills/` is an **owned skill** of that namespace; a skill under the
-top-level `skills/` is a **shared skill**. See [Skills](#skills).
+`default.toml`. A skill under `agents/<namespace>/skills/` belongs to that namespace. See [Skills](#skills).
 
 > Two distinct files are involved when you work with taps: the **on-disk tap repo** (the tree above — `agents/`,
-> `deps/`, `skills/`, `capabilities/`, `workflows/`, and `plugins/`) and **your `config.toml`** (where `[taps]`,
+> `deps/`, `capabilities/`, `workflows/`, and `plugins/`) and **your `config.toml`** (where `[taps]`,
 > `[capabilities]`, and `[registry]` live). Each TOML snippet below notes which file it belongs to.
 
 ## Agent Manifests
@@ -181,7 +177,7 @@ If the role needs tools to manage its configuration (`mcp` / `skill` / `capabili
 
 An agent covers a whole field of work and does the work itself. A specialty inside the field (a procedure, a format, a
 jurisdiction, a platform) is a skill of the agent's namespace. This is the default, and it is how the community tap
-`muvon/tap` is built: 34 base agents, about 330 skills, no variants.
+`muvon/tap` is built: 34 base agents, hundreds of namespace-owned skills, no variants.
 
 A variant (`<namespace>:<variant>`) is the exception. It is for a private tap, and only when a skill cannot do the job.
 Choose by asking, in this order:
@@ -196,30 +192,30 @@ A variant is a complete manifest of its own, so each thing it repeats from the b
 
 ## Skills
 
-Skills are reusable instruction packs. Each specialty procedure of an agent is a skill, in one of two places:
+Each tap skill lives at `agents/<namespace>/skills/<skill>/SKILL.md`. Its owner namespace comes from that path
+and includes the base agent and every variant. Octomind ignores the legacy top-level tap `skills/` directory
+and any `domains:` in tap skill frontmatter. Move each legacy skill under its owner namespace and remove that
+field; the separate capability `domains` gate is unchanged.
 
-- An owned skill, at `agents/<namespace>/skills/<skill>/SKILL.md`, belongs to that namespace and applies to its base
-  agent and every variant. It needs no `domains:` line, and a `domains:` line in it is ignored.
-- A shared skill, at `skills/<skill>/SKILL.md`, is bound to namespaces by its `domains:` line, for example
-  `domains: developer devops`. Without `domains:` it is manual-only.
-
-A skill is addressed by its bare name in both places. When a shared and an owned skill of one tap have the same name,
-the shared skill is used. A skill loads when the user's message matches its `rules:` in SKILL.md frontmatter, when a
-workflow step lists it in `skills = [...]`, when `OCTOMIND_SKILLS=a,b octomind run <name>` preloads it, or when
-`/skill use <name>` loads it by hand. See [Skills](../usage/15-skills.md) for full documentation.
+Rules, workflow steps, `OCTOMIND_SKILLS`, and bare-name loads can activate tap skills only in their owner namespace.
+Manual lists include all installed tap namespaces. Use `/skill <namespace>/<name>` or the `skill` tool with the
+same reference to borrow instructions from another namespace without activating capabilities or validators.
+Run or delegate to the specialist for work that needs its tools. See [Skills](../usage/15-skills.md).
 
 Skills are **not tap-only**. They are resolved (first-wins, deduped by name) from, in order: taps, then
 `<workdir>/.agents/skills/`, then `~/.agents/skills/`. Agent Plugin skills are searched next, followed by skills
 that a plugin such as Besydr generates. Later sources cannot shadow an authored skill already found by name.
+The tap ownership rule does not change these sources. [Skills over MCP](../usage/07-mcp-tools.md#skill--skill-management-from-taps)
+are a separate mechanism: the `skill` tool loads them from connected servers, not from tap directories.
 
-A skill may declare `capabilities: [...]` in its frontmatter. Activation loads their servers. Forgetting the skill
-releases its server references and offloads servers no remaining skill owns; old injected content is cleaned up at the
-next compression.
+A skill may declare `capabilities: [...]` in its frontmatter. Full activation loads their servers; a manual
+cross-namespace load does not. Forgetting a skill releases any server references it holds; old injected content is
+cleaned up at the next compression.
 
 ### Skill Structure
 
 ```text
-skills/code-review/
+agents/developer/skills/code-review/
   SKILL.md              # Instructions (injected into context)
   validate              # Optional: validation script
   scripts/
@@ -260,9 +256,9 @@ initialization. CWD resolves later when rendering prompts. Escape any literal yo
 the braces (`{{{{INPUT:KEY}}}}`).
 
 - **`{{INPUT:KEY}}`** — persistent value store. Prompted from the user **once**, then saved to `inputs.toml` under the
-  data root and reused on every later run. Use it for credentials/IDs you want to enter a single time. (The in-process
-  non-interactive resolver scope fails on missing values, but the CLI ACP subprocess path does not enter that scope.
-  Populate inputs before running unattended.)
+  data root and reused on every later run. Use it for credentials/IDs you want to enter a single time. (The non-interactive
+  resolver scope fails on missing values. A tap run served inside the session's process is in that scope; an
+  `octomind acp` process started on its own is not. Populate inputs before running unattended.)
 
 - **`{{ENV:KEY}}`** — environment variable. If `KEY` is set, even to an empty string, it is used directly; otherwise the
   user is prompted and the value is appended to `./.env` in the current directory (loaded automatically next run) and
@@ -286,7 +282,7 @@ When an agent calls `tap(action="run", prompt=…)`, the runtime picks the targe
 # Uses: *
 ```
 
-In the community tap `assistant` is the only agent with `# Uses: *`; other agents with `orchestration` list the agents that take over part of their own work, for example `developer` lists `designer` and `security-analyst`. An agent that reaches no other agent can still start copies of itself with `tap` (see [From within a session](#from-within-a-session--the-tap-orchestration-tool)).
+In the community tap `assistant` is the only agent with `# Uses: *`; other agents with `orchestration` list the agents that take over part of their own work. From the tap checkout, run `grep -H '^# Uses:' agents/*/default.toml` to see the current handoffs. An agent that reaches no other agent can still start copies of itself with `tap` (see [From within a session](#from-within-a-session--the-tap-orchestration-tool)).
 
 For example, use a stored project label and an environment-supplied service URL in a manifest:
 
@@ -520,7 +516,7 @@ When a name resolves to a tap agent, Octomind runs the full resolution pipeline:
 6. **Merge** the manifest into config and start the session
 
 If a manifest needs a missing value, resolution can prompt on stderr before the session starts. Supply credentials
-before automating ACP/tap subprocesses; do not expect their stdin to be available for interactive credential entry.
+before automating ACP agents and tap runs; do not expect their stdin to be available for interactive credential entry.
 
 ### From within a session — the `tap` orchestration tool
 
@@ -548,14 +544,18 @@ These are JSON argument objects for separate MCP calls:
 Use the actual `id` returned by `run` in place of the illustrative ID below:
 
 ```json
-{"action": "stop", "session": "tap-my-agents-run3"}
+{"action": "stop", "session": "tap-my-agents-red-door"}
 ```
 
 After a run has stopped or finished, resume it within the same parent session:
 
 ```json
-{"action": "run", "session": "tap-my-agents-run3", "prompt": "Summarize your conclusions"}
+{"action": "run", "session": "tap-my-agents-red-door", "prompt": "Summarize your conclusions"}
 ```
+
+`model` optionally overrides the child model without changing the role. When omitted, a new run uses the configured model and a resumed run keeps its saved model.
+
+`effort` optionally overrides the child's reasoning effort (`none`, `low`, `medium`, `high`, `xhigh` or `max`). When omitted, a new run uses the role's configured level and a resumed run keeps the level it started with.
 
 `workdir` defaults to the parent session's directory. Resume reuses the original role and workdir and rejects an
 already-running job. Jobs are tracked in the parent session, so `list` is a run list, not the installed role catalog.
@@ -566,14 +566,15 @@ To activate capabilities matching an intent in the current session, use the addi
 {"action": "capability", "prompt": "Search the codebase for authentication handlers"}
 ```
 
-Each `run` returns a run id of the form `tap-<role-with-dashes>-runN` (e.g. `tap-my-agents-run3` for
-`my-agents`). Use that id to `stop` a run or to resume it (pass it back as `session` on a subsequent `run`).
+Each `run` returns a run id of the form `tap-<role-with-dashes>-<word>-<word>` (e.g.
+`tap-my-agents-red-door` for `my-agents`). No two runs get the same pair of words, and neighbouring runs share
+neither word. Use that id to `stop` a run or to resume it (pass it back as `session` on a subsequent `run`).
 
-`run` ranks the agents the caller may reach by cosine similarity between the prompt and each agent's title and
-description. The best one gets the task when it clears a score threshold and a margin over the second best. If a judgement plugin answers for the pick, its choice among the top candidates replaces that decision; with no answer the score decision stands. If nothing matches, `run` starts nothing and returns an
-error that begins `No agent was matched to this task.` and lists the closest agents; the same call with `role` set to one of those names starts that agent without
-matching. Matching needs the local embedding
-model. Runs always execute in the
+Without `role`, `run` [matches the brief](../usage/07-mcp-tools.md#agent-matching) first against reachable
+agent headers, then against a blend of headers and owned-skill metadata across the catalog. Only a reachable agent
+can win. A plugin judgement cannot override the scorer. If neither pass matches, `run` starts nothing and returns
+an error beginning `No agent was matched to this task.` with the closest reachable headers. An explicitly named
+reachable `role` bypasses matching. Matching needs the local embedding model. Runs always execute in the
 background; the reply lands as a user message in the next turn. See [MCP Tools —
 `tap`](../usage/07-mcp-tools.md#tap-tool-run-agents-from-taps) for the full schema.
 
@@ -673,4 +674,4 @@ Persisted `{{INPUT:KEY}}` answers live alongside the cache in `inputs.toml` unde
 - [Skills](../usage/15-skills.md) — skill authoring and activation rules.
 - [Workflows](../usage/09-workflows.md) — tap workflow files and CLI execution.
 - [Configuration Reference](../reference/03-config-reference.md) — role and model settings.
-- [ACP Protocol](02-acp-protocol.md) — subprocess transport used by tap runs.
+- [ACP Protocol](02-acp-protocol.md) — protocol used by tap runs, inside the session's process or over a child's stdio.

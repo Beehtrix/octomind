@@ -20,6 +20,7 @@ pub mod cache;
 pub mod cache_keepalive; // Idle-time prompt cache keepalive pings
 pub mod cancellation; // Cancellation management
 pub mod chat; // Chat session logic
+#[cfg(feature = "tui")]
 pub(crate) mod chat_helper; // Chat command completion
 pub mod context; // Session-scoped context for multi-session concurrency
 pub mod dedup; // Tool result deduplication
@@ -35,6 +36,7 @@ pub mod output; // Output abstraction for streaming messages
 mod project_context;
 pub mod video; // Video processing and attachment utilities // Project context collection and management
 			   // Provider abstraction layer moved to src/providers
+pub mod background_jobs; // Session-owned background tool jobs
 pub(crate) mod delegation_context;
 pub mod guardrails; // Project-local deny rules evaluated before each tool call
 pub mod hooks; // Post-result hooks → inbox injection
@@ -47,7 +49,6 @@ pub mod repeat_guard; // Octomind's own count of repeated tool rounds, for the h
 pub mod report; // Session usage reporting
 pub mod self_report; // The status line the agent ends each response with
 pub mod share; // /share: upload session JSONL → octomind.run/r/<id>
-pub mod shell_jobs; // Pending octofs background shell jobs (detached builds/tests)
 pub mod smart_summarizer; // Smart text summarization for context management
 pub mod tap_runs; // Registry for agents launched via the `tap` core tool
 pub mod timing; // Human time and energy estimate behind /report
@@ -60,7 +61,9 @@ pub use crate::providers::{AiProvider, ProviderExchange, ProviderFactory, Provid
 pub use cache::{CacheManager, CacheStatistics};
 pub use helper_functions::summarize_context;
 pub use layers::{InputMode, Layer, LayerConfig, LayerResult};
-pub use model_utils::{model_max_input_tokens, model_supports_caching};
+#[cfg(test)]
+pub(crate) use model_utils::async_tools_for_tests;
+pub use model_utils::{model_max_input_tokens, model_supports_async_tools, model_supports_caching};
 pub use output::{detect_output_mode, JsonlSink, OutputMode, OutputSink, SilentSink, WebSocketSink};
 pub use project_context::ProjectContext;
 pub use smart_summarizer::SmartSummarizer;
@@ -75,8 +78,8 @@ pub use token_counter::{
 pub fn has_pending_async_work() -> bool {
 	has_pending_handback()
 		|| crate::mcp::orchestration::has_pending_schedules()
-		|| crate::mcp::orchestration::has_running_monitors()
-		|| shell_jobs::has_pending()
+		|| crate::mcp::orchestration::has_deadline_monitors()
+		|| background_jobs::has_pending()
 }
 
 /// Work that comes back into the current session by itself, as a follow-up
@@ -126,6 +129,11 @@ pub struct Message {
 	/// [`crate::mcp::code::kept_calls`] keeps them.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub script_calls: Vec<crate::mcp::ScriptCall>,
+	/// For the result of a call that outlived its round: whether it found the
+	/// call still running, or ended it and how. Unset for an ordinary result,
+	/// which is a final one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tool_result_status: Option<octolib::llm::ToolResultStatus>,
 }
 
 fn default_cache_marker() -> bool {
@@ -153,6 +161,7 @@ impl Default for Message {
 			thinking: None,
 			id: None,
 			script_calls: Vec::new(),
+			tool_result_status: None,
 		}
 	}
 }
@@ -181,6 +190,7 @@ pub fn is_system_managed_user_content(content: &str) -> bool {
 		|| trimmed.starts_with(CONTINUATION_TAG_OPEN)
 		|| trimmed.starts_with("<system-note>")
 		|| trimmed.starts_with("<background_job ")
+		|| trimmed.starts_with(recite::STANDING_BLOCK_PREFIX)
 		|| crate::mcp::runtime::skill::is_skill_message(content)
 		|| is_supervisor_injection(content)
 }
@@ -722,6 +732,7 @@ impl Session {
 
 pub mod persistence;
 
+#[cfg(feature = "tui")]
 pub mod picker; // Interactive fuzzy session picker (bare `octomind` in a terminal)
 pub use persistence::{
 	append_to_session_file, clean_interrupted_tool_calls, extract_runtime_state_from_log,

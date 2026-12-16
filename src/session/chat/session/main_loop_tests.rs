@@ -12,20 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::super::core::SessionInitParams;
 use super::*;
+use crate::directories::test_support::SharedDataDir;
 use crate::session::chat::test_support::{fake_provider_config, spawn_stub, ENV_LOCK};
 use crate::session::Message;
-
-fn msg(role: &str) -> Message {
-	Message {
-		role: role.to_string(),
-		..Default::default()
-	}
-}
-
-fn msgs(roles: &[&str]) -> Vec<Message> {
-	roles.iter().map(|r| msg(r)).collect()
-}
 
 fn template_config() -> crate::config::Config {
 	let mut config: crate::config::Config = toml::from_str(include_str!("../../../../config-templates/default.toml"))
@@ -36,31 +27,6 @@ fn template_config() -> crate::config::Config {
 
 fn session_args() -> super::super::GenericSessionArgs {
 	super::super::GenericSessionArgs::new("assistant".to_string())
-}
-
-/// Sandbox `OCTOMIND_DATA_DIR` at a fresh tempdir for the guard's lifetime.
-/// Tests using it must stay `#[serial]` — env vars are process-global.
-struct DataDirGuard {
-	_dir: tempfile::TempDir,
-	previous: Option<std::ffi::OsString>,
-}
-
-impl DataDirGuard {
-	fn new() -> Self {
-		let previous = std::env::var_os("OCTOMIND_DATA_DIR");
-		let dir = tempfile::tempdir().unwrap();
-		std::env::set_var("OCTOMIND_DATA_DIR", dir.path());
-		Self { _dir: dir, previous }
-	}
-}
-
-impl Drop for DataDirGuard {
-	fn drop(&mut self) {
-		match self.previous.take() {
-			Some(value) => std::env::set_var("OCTOMIND_DATA_DIR", value),
-			None => std::env::remove_var("OCTOMIND_DATA_DIR"),
-		}
-	}
 }
 
 /// The single `.jsonl.zst` file in the sandboxed sessions dir — e2e run tests
@@ -75,46 +41,6 @@ fn sole_session_file() -> std::path::PathBuf {
 	files.sort();
 	assert_eq!(files.len(), 1, "expected exactly one session file, got {files:?}");
 	files.pop().unwrap()
-}
-
-#[test]
-fn test_first_call_truncates_to_user_message() {
-	// User message added, API call interrupted before any tool ran →
-	// remove the user message for a clean retry.
-	let messages = msgs(&["system", "user"]);
-	assert_eq!(interrupted_call_truncation(&messages, Some(1)), Some(1));
-
-	// Assistant text may already be streaming — still no tools → truncate.
-	let messages = msgs(&["system", "user", "assistant"]);
-	assert_eq!(interrupted_call_truncation(&messages, Some(1)), Some(1));
-}
-
-#[test]
-fn test_multiturn_with_tools_preserves_everything() {
-	// Tool results after the user message: truncating would orphan the
-	// assistant(tool_calls) + tool_result pairing the API already accepted.
-	let messages = msgs(&["system", "user", "assistant", "tool"]);
-	assert_eq!(interrupted_call_truncation(&messages, Some(1)), None);
-}
-
-#[test]
-fn test_tools_from_previous_turns_do_not_count() {
-	// A tool message BEFORE this operation's user message belongs to a prior
-	// turn — the current operation is still a clean first call.
-	let messages = msgs(&["user", "assistant", "tool", "user"]);
-	assert_eq!(interrupted_call_truncation(&messages, Some(3)), Some(3));
-}
-
-#[test]
-fn test_missing_or_stale_index_preserves_state() {
-	let messages = msgs(&["system", "user"]);
-	// No operation context → nothing to truncate
-	assert_eq!(interrupted_call_truncation(&messages, None), None);
-	// Index at/past the end (already rolled back elsewhere) → no-op
-	assert_eq!(interrupted_call_truncation(&messages, Some(2)), None);
-	assert_eq!(interrupted_call_truncation(&messages, Some(99)), None);
-	// Empty session
-	assert_eq!(interrupted_call_truncation(&[], Some(0)), None);
 }
 
 fn snapshot(text: &str) -> JobStatusRead {
@@ -167,9 +93,9 @@ fn background_job_unavailable_status_is_reported_as_is() {
 async fn background_job_finished_status_is_forgotten() {
 	let session_id = "main-loop-finished-background-job";
 	let uri = "custommcp://tasks/finished";
-	crate::session::shell_jobs::clear_for_session(session_id);
-	crate::session::shell_jobs::register_for_session(session_id, "custommcp", uri, "background task");
-	assert!(crate::session::shell_jobs::complete_for_session(
+	crate::session::background_jobs::clear_for_session(session_id);
+	crate::session::background_jobs::register_for_session(session_id, "custommcp", uri, "background task");
+	assert!(crate::session::background_jobs::complete_for_session(
 		session_id, uri, "done"
 	));
 
@@ -182,15 +108,15 @@ async fn background_job_finished_status_is_forgotten() {
 
 	assert!(reported_statuses.is_empty());
 	assert!(checked_jobs.is_empty());
-	crate::session::shell_jobs::clear_for_session(session_id);
+	crate::session::background_jobs::clear_for_session(session_id);
 }
 
 #[tokio::test]
 async fn background_job_left_running_at_turn_end_is_checked_at_once() {
 	let session_id = "main-loop-unchecked-background-job";
 	let uri = "custommcp://tasks/unchecked";
-	crate::session::shell_jobs::clear_for_session(session_id);
-	crate::session::shell_jobs::register_for_session(session_id, "custommcp", uri, "background task");
+	crate::session::background_jobs::clear_for_session(session_id);
+	crate::session::background_jobs::register_for_session(session_id, "custommcp", uri, "background task");
 
 	crate::session::context::with_session_id(session_id.to_string(), async {
 		let mut checked_jobs = std::collections::HashSet::new();
@@ -199,7 +125,7 @@ async fn background_job_left_running_at_turn_end_is_checked_at_once() {
 		assert_eq!(reconcile_delay(&checked_jobs), BACKGROUND_JOB_RECONCILE);
 	})
 	.await;
-	crate::session::shell_jobs::clear_for_session(session_id);
+	crate::session::background_jobs::clear_for_session(session_id);
 }
 
 /// An MCP task's poller delivers its outcome itself, so the turn that leaves a
@@ -211,11 +137,17 @@ async fn background_task_left_running_at_turn_end_is_never_reported_however_long
 	let session_id = "main-loop-background-task";
 	let key = "job1-2".to_string();
 	let status = "shell: cargo test · PID 42 (stop: kill -- -42) · running 30s · test a ... ok";
-	crate::session::shell_jobs::clear_for_session(session_id);
-	let (_stop, claim) =
-		crate::session::shell_jobs::register_task_for_session(session_id, "custommcp", &key, "background task");
-	crate::session::shell_jobs::set_status_for_claim(session_id, &key, claim, status);
-	crate::session::shell_jobs::age_for_tests(session_id, &key);
+	crate::session::background_jobs::clear_for_session(session_id);
+	let (_stop, claim) = crate::session::background_jobs::register_async_call_for_session(
+		session_id,
+		"custommcp",
+		&key,
+		"background task",
+		"shell",
+		"toolu_1",
+	);
+	crate::session::background_jobs::set_status_for_claim(session_id, &key, claim, status);
+	crate::session::background_jobs::age_for_tests(session_id, &key);
 
 	crate::session::context::with_session_id(session_id.to_string(), async {
 		crate::session::inbox::init_inbox_for_session();
@@ -234,8 +166,8 @@ async fn background_task_left_running_at_turn_end_is_never_reported_however_long
 		assert!(reported_statuses.is_empty());
 	})
 	.await;
-	assert!(crate::session::shell_jobs::has_pending_for_session(session_id));
-	crate::session::shell_jobs::clear_for_session(session_id);
+	assert!(crate::session::background_jobs::has_pending_for_session(session_id));
+	crate::session::background_jobs::clear_for_session(session_id);
 }
 
 /// Losing track belongs to the job nobody could observe, not to the session's
@@ -249,7 +181,7 @@ async fn background_task_left_running_at_turn_end_is_never_reported_however_long
 #[tokio::test]
 async fn a_job_nobody_could_observe_is_reported_lost_while_a_younger_one_still_delivers() {
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let session_id = "main-loop-lost-background-jobs";
 	let lost = "test-mcp://jobs/lost";
 	let young = "test-mcp://jobs/young";
@@ -266,20 +198,22 @@ async fn a_job_nobody_could_observe_is_reported_lost_while_a_younger_one_still_d
 	// Two overlapping waiters, as a chained build leaves behind. Neither has a
 	// server to read, so every status check on them fails: the older one's
 	// outage has already run the whole budget, the younger one's has not begun.
-	crate::session::shell_jobs::clear_for_session(session_id);
-	crate::session::shell_jobs::register_for_session(session_id, "test-mcp", lost, "shell: cargo build");
-	crate::session::shell_jobs::register_for_session(session_id, "test-mcp", young, "shell: bin/train");
-	let lost_claim = crate::session::shell_jobs::registration_for_session(session_id, lost).expect("registered");
+	crate::session::background_jobs::clear_for_session(session_id);
+	crate::session::background_jobs::register_for_session(session_id, "test-mcp", lost, "shell: cargo build");
+	crate::session::background_jobs::register_for_session(session_id, "test-mcp", young, "shell: bin/train");
+	let lost_claim = crate::session::background_jobs::registration_for_session(session_id, lost).expect("registered");
 	assert_eq!(
-		crate::session::shell_jobs::observation_failed_for_session(session_id, lost, lost_claim),
+		crate::session::background_jobs::observation_failed_for_session(session_id, lost, lost_claim),
 		Some(false)
 	);
-	assert!(crate::session::shell_jobs::exhaust_outage_for_tests(session_id, lost));
+	assert!(crate::session::background_jobs::exhaust_outage_for_tests(
+		session_id, lost
+	));
 
 	let driver = async {
 		// The reconcile pass reports the unobservable job lost...
 		tokio::time::timeout(std::time::Duration::from_secs(30), async {
-			while crate::session::shell_jobs::is_watched_for_session(session_id, lost) {
+			while crate::session::background_jobs::is_watched_for_session(session_id, lost) {
 				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 			}
 		})
@@ -291,9 +225,9 @@ async fn a_job_nobody_could_observe_is_reported_lost_while_a_younger_one_still_d
 		// update delivers it — the shared finalization, which queues the result
 		// before the job stops being pending — and it is the run's last result:
 		// the run must answer it, not end with it still queued.
-		let claim = crate::session::shell_jobs::claim_delivery_for_session(session_id, "test-mcp", young)
+		let claim = crate::session::background_jobs::claim_delivery_for_session(session_id, "test-mcp", young)
 			.expect("the younger job must still be watched once the older one lost tracking");
-		assert!(crate::session::shell_jobs::deliver_for_session(
+		assert!(crate::session::background_jobs::deliver_for_session(
 			session_id,
 			young,
 			"status: exited with code 0",
@@ -339,7 +273,7 @@ async fn a_job_nobody_could_observe_is_reported_lost_while_a_younger_one_still_d
 	assert!(
 		contents.iter().any(|c| c.contains(&format!(
 			"<background_job resource=\"{lost}\"{}>",
-			crate::session::shell_jobs::DELIVERY_ERROR_ATTR
+			crate::session::background_jobs::DELIVERY_ERROR_ATTR
 		)) && c.contains("outcome is unknown")),
 		"the lost job's result must reach the model: {contents:?}"
 	);
@@ -349,7 +283,7 @@ async fn a_job_nobody_could_observe_is_reported_lost_while_a_younger_one_still_d
 			.any(|c| c.contains(&format!("<background_job resource=\"{lost}\">"))),
 		"the lost job has no completion to deliver: {contents:?}"
 	);
-	crate::session::shell_jobs::clear_for_session(session_id);
+	crate::session::background_jobs::clear_for_session(session_id);
 }
 
 /// A resource's status is news once: the first check reports it, and the same
@@ -360,8 +294,8 @@ async fn a_job_nobody_could_observe_is_reported_lost_while_a_younger_one_still_d
 async fn a_resource_status_is_reported_once_per_distinct_reading() {
 	let session_id = "main-loop-repeated-resource-status";
 	let uri = "test-mcp://jobs/quiet";
-	crate::session::shell_jobs::clear_for_session(session_id);
-	crate::session::shell_jobs::register_for_session(session_id, "test-mcp", uri, "shell: cargo build");
+	crate::session::background_jobs::clear_for_session(session_id);
+	crate::session::background_jobs::register_for_session(session_id, "test-mcp", uri, "shell: cargo build");
 
 	crate::session::context::with_session_id(session_id.to_string(), async {
 		crate::session::inbox::init_inbox_for_session();
@@ -378,101 +312,27 @@ async fn a_resource_status_is_reported_once_per_distinct_reading() {
 			}
 		}
 		assert!(
-			crate::session::shell_jobs::is_watched_for_session(session_id, uri),
+			crate::session::background_jobs::is_watched_for_session(session_id, uri),
 			"still tracked"
 		);
 
-		assert!(crate::session::shell_jobs::exhaust_outage_for_tests(session_id, uri));
+		assert!(crate::session::background_jobs::exhaust_outage_for_tests(
+			session_id, uri
+		));
 		reconcile_pending_background_jobs(&mut reported_statuses, &mut checked_jobs).await;
 		let batch = crate::session::inbox::drain_inbox_batch();
 		assert_eq!(batch.len(), 1, "{batch:?}");
 		assert!(batch[0].content.contains("lost track"), "{}", batch[0].content);
-		assert!(!crate::session::shell_jobs::is_watched_for_session(session_id, uri));
+		assert!(!crate::session::background_jobs::is_watched_for_session(
+			session_id, uri
+		));
 		// Each pass forgets the statuses of jobs no longer pending before it reports.
 		reconcile_pending_background_jobs(&mut reported_statuses, &mut checked_jobs).await;
 		assert!(reported_statuses.is_empty(), "a finished job's status is forgotten");
 		assert!(checked_jobs.is_empty(), "and is not checked again");
 	})
 	.await;
-	crate::session::shell_jobs::clear_for_session(session_id);
-}
-
-#[test]
-fn test_clipboard_image_refused_for_known_non_vision_model() {
-	use crate::session::chat::reedline_adapter::PendingClipboardItem;
-	use crate::session::image::{ImageAttachment, ImageData, SourceType};
-
-	let mut session = ChatSession::for_tests(Vec::new());
-	session.model = "openai:gpt-3.5-turbo".to_string();
-	let attachment = ImageAttachment {
-		data: ImageData::Base64("unused".to_string()),
-		media_type: "image/png".to_string(),
-		source_type: SourceType::Clipboard,
-		dimensions: Some((1, 1)),
-		size_bytes: None,
-	};
-
-	apply_clipboard_items(&mut session, vec![PendingClipboardItem::Image(attachment)]);
-	assert!(!session.has_pending_image());
-}
-
-#[test]
-fn test_clipboard_image_attached_for_unknown_proxy_model() {
-	use crate::session::chat::reedline_adapter::PendingClipboardItem;
-	use crate::session::image::{ImageAttachment, ImageData, SourceType};
-
-	let mut session = ChatSession::for_tests(Vec::new());
-	session.model = "openrouter:vendor/totally-unknown-model-xyz".to_string();
-	let attachment = ImageAttachment {
-		data: ImageData::Base64("unused".to_string()),
-		media_type: "image/png".to_string(),
-		source_type: SourceType::Clipboard,
-		dimensions: Some((1, 1)),
-		size_bytes: None,
-	};
-
-	apply_clipboard_items(&mut session, vec![PendingClipboardItem::Image(attachment)]);
-	assert!(session.has_pending_image());
-}
-
-#[test]
-fn test_clipboard_video_refused_for_known_non_video_model() {
-	use crate::session::chat::reedline_adapter::PendingClipboardItem;
-	use crate::session::video::{SourceType, VideoAttachment, VideoData};
-
-	let mut session = ChatSession::for_tests(Vec::new());
-	session.model = "openai:gpt-3.5-turbo".to_string();
-	let attachment = VideoAttachment {
-		data: VideoData::Base64("unused".to_string()),
-		media_type: "video/mp4".to_string(),
-		source_type: SourceType::Clipboard,
-		dimensions: Some((1, 1)),
-		size_bytes: None,
-		duration_secs: None,
-	};
-
-	apply_clipboard_items(&mut session, vec![PendingClipboardItem::Video(attachment)]);
-	assert!(!session.has_pending_video());
-}
-
-#[test]
-fn test_clipboard_video_attached_for_unknown_proxy_model() {
-	use crate::session::chat::reedline_adapter::PendingClipboardItem;
-	use crate::session::video::{SourceType, VideoAttachment, VideoData};
-
-	let mut session = ChatSession::for_tests(Vec::new());
-	session.model = "openrouter:vendor/totally-unknown-model-xyz".to_string();
-	let attachment = VideoAttachment {
-		data: VideoData::Base64("unused".to_string()),
-		media_type: "video/mp4".to_string(),
-		source_type: SourceType::Clipboard,
-		dimensions: Some((1, 1)),
-		size_bytes: None,
-		duration_secs: None,
-	};
-
-	apply_clipboard_items(&mut session, vec![PendingClipboardItem::Video(attachment)]);
-	assert!(session.has_pending_video());
+	crate::session::background_jobs::clear_for_session(session_id);
 }
 
 #[test]
@@ -495,7 +355,7 @@ fn test_telemetry_context_reports_resume_sandbox_and_server_count() {
 fn test_record_session_telemetry_smoke() {
 	// Buffers (or drops, under DNT) one session-end row without panicking.
 	let session = ChatSession::for_tests(Vec::new());
-	record_session_telemetry(&session, "piped", false, false, 0);
+	record_session_telemetry(&session, "piped", false, false, 0, None);
 }
 
 #[tokio::test]
@@ -542,7 +402,7 @@ async fn test_start_webhook_guards_starts_listener_for_valid_hook() {
 #[serial_test::serial]
 #[tokio::test]
 async fn test_init_session_runtime_without_hooks() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let config = template_config();
 	let args = session_args();
 	let chat_session = ChatSession::for_tests(Vec::new());
@@ -560,7 +420,7 @@ async fn test_init_session_runtime_without_hooks() {
 #[tokio::test]
 async fn test_run_session_with_input_plain_turn() {
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 
 	let url = spawn_stub(vec![crate::session::chat::test_support::final_response(
 		"Hello from stub",
@@ -596,7 +456,7 @@ async fn test_run_session_with_input_plain_turn() {
 #[tokio::test]
 async fn test_run_session_with_input_done_command_exits_cleanly() {
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 
 	// No stub needed: /done on a fresh session has nothing to compress and
 	// must return before any API call.
@@ -626,7 +486,7 @@ async fn test_run_session_with_input_done_command_exits_cleanly() {
 #[tokio::test]
 async fn test_run_session_with_input_done_with_instructions_processes_turn() {
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 
 	let url = spawn_stub(vec![crate::session::chat::test_support::final_response("Wrapped up")]).await;
 	std::env::set_var("OLLAMA_API_URL", &url);
@@ -659,7 +519,7 @@ async fn test_run_session_with_input_done_with_instructions_processes_turn() {
 #[tokio::test]
 async fn test_run_session_with_input_info_command_handled() {
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 
 	// /info is handled as a command: no API call, session saved, clean exit.
 	let config = fake_provider_config();
@@ -716,7 +576,7 @@ async fn test_print_command_output_jsonl_and_cli_branches() {
 #[tokio::test]
 async fn test_run_session_with_input_exit_command_saves_and_exits() {
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 
 	let config = fake_provider_config();
 	run_interactive_session_with_input(&session_args(), &config, "/exit")
@@ -738,7 +598,7 @@ async fn test_run_session_with_input_exit_command_saves_and_exits() {
 #[tokio::test]
 async fn test_run_session_with_input_new_command_exits_with_note() {
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 
 	let config = fake_provider_config();
 	run_interactive_session_with_input(&session_args(), &config, "/new")
@@ -753,7 +613,7 @@ async fn test_run_session_with_input_new_command_exits_with_note() {
 #[tokio::test]
 async fn test_run_session_with_input_unknown_slash_treated_as_user_input() {
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 
 	let url = spawn_stub(vec![crate::session::chat::test_support::final_response(
 		"Hello from stub",
@@ -789,7 +649,7 @@ async fn test_run_session_with_input_unknown_slash_treated_as_user_input() {
 #[tokio::test]
 async fn test_run_session_with_input_api_error_propagates() {
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 
 	let url = crate::session::chat::test_support::spawn_stub_with_status(vec![(
 		500,
@@ -814,7 +674,7 @@ async fn test_run_session_with_input_api_error_propagates() {
 #[tokio::test]
 async fn test_run_session_with_input_followup_api_error_propagates() {
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 
 	// First call returns a tool call; the tool executes fine, but the
 	// follow-up completion fails — the run must surface that error.
@@ -844,7 +704,7 @@ async fn test_run_session_with_input_followup_api_error_propagates() {
 #[tokio::test]
 async fn test_run_session_with_input_jsonl_mode_completes_turn() {
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 
 	let url = spawn_stub(vec![crate::session::chat::test_support::final_response(
 		"Hello from stub",
@@ -880,7 +740,7 @@ async fn test_run_session_with_input_jsonl_mode_completes_turn() {
 #[tokio::test]
 async fn test_run_session_with_input_due_schedule_drives_second_turn() {
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 
 	// Turn 1: the model registers a schedule entry firing immediately
 	// (`when: "now"`). Turn 2: the flushed inbox message drives a second
@@ -923,7 +783,7 @@ async fn test_run_session_with_input_due_schedule_drives_second_turn() {
 #[tokio::test]
 async fn test_run_session_with_input_batches_two_due_schedules_into_one_turn() {
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 
 	// Turn 1 registers TWO entries firing immediately. Both flush to the inbox
 	// and answer in a single turn, so only three scripted responses are needed —
@@ -1019,7 +879,7 @@ async fn persisted_compressible_session(name: &str) {
 #[tokio::test]
 async fn test_run_session_with_input_done_compresses_resumed_session() {
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	persisted_compressible_session("cov-done-compress").await;
 
 	// The /done compression decision+summary call, then the wrap-up turn.
@@ -1129,7 +989,7 @@ async fn info_supervisor_usage_reaches_non_interactive_jsonl_and_cli() {
 #[tokio::test]
 #[serial_test::serial]
 async fn runtime_guard_drop_cancels_only_its_session_tasks() {
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 	let config = template_config();
 	let args = session_args();
 	let mut session = ChatSession::for_tests(Vec::new());
@@ -1142,8 +1002,17 @@ async fn runtime_guard_drop_cancels_only_its_session_tasks() {
 			.unwrap()
 	})
 	.await;
-	let (stop, _) = crate::session::shell_jobs::register_task_for_session(&session_id, "server", "task", "build");
-	let (other_stop, _) = crate::session::shell_jobs::register_task_for_session(&other_id, "server", "task", "test");
+	let (stop, _) = crate::session::background_jobs::register_async_call_for_session(
+		&session_id,
+		"server",
+		"task",
+		"build",
+		"shell",
+		"toolu_1",
+	);
+	let (other_stop, _) = crate::session::background_jobs::register_async_call_for_session(
+		&other_id, "server", "task", "test", "shell", "toolu_1",
+	);
 
 	// Drop outside the task-local scope: the guard must retain its owner's ID.
 	drop(guards);
@@ -1151,16 +1020,19 @@ async fn runtime_guard_drop_cancels_only_its_session_tasks() {
 		stop.has_changed().is_err(),
 		"session teardown must close the poller's stop channel"
 	);
-	assert!(!crate::session::shell_jobs::has_pending_for_session(&session_id));
-	assert!(crate::session::shell_jobs::has_pending_for_session(&other_id));
+	assert!(!crate::session::background_jobs::has_pending_for_session(&session_id));
+	assert!(crate::session::background_jobs::has_pending_for_session(&other_id));
 	assert!(!other_stop.has_changed().expect("other session must remain active"));
-	crate::session::shell_jobs::clear_for_session(&other_id);
+	crate::session::background_jobs::clear_for_session(&other_id);
 }
 
+// `/new` restarts a session in place, which only the interactive loop does.
+#[cfg(feature = "tui")]
 #[tokio::test]
 #[serial_test::serial]
 async fn new_session_releases_active_fixed_port_hook_before_runtime_init() {
-	let _data = DataDirGuard::new();
+	use super::super::commands::CommandResult;
+	let _data = SharedDataDir::new();
 	let script_dir = tempfile::tempdir().unwrap();
 	let script = script_dir.path().join("hook.sh");
 	std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
@@ -1276,7 +1148,7 @@ async fn test_run_session_with_input_commands_that_end_the_run_send_session_end_
 	use crate::plugins::test_support::{connect_stub, stub_config, StubPlugin};
 
 	let _guard = ENV_LOCK.lock().await;
-	let _data = DataDirGuard::new();
+	let _data = SharedDataDir::new();
 
 	let stub = StubPlugin::new(&[event::SESSION_END]);
 	// Registers the stub under its name; the run below connects it for its own session.

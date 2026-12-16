@@ -51,7 +51,7 @@ pub fn get_tap_function() -> McpFunction {
 		freeform: None,
 		// The tapped agent may change anything its own tools can.
 		annotations: Some(rmcp::model::ToolAnnotations::new().read_only(false)),
-		description: r#"Delegate work to installed or session-private tap roles. A role is a pre-built agent persona — its own system prompt, model, and tool kit. Send the task, and the agent that fits it is matched and started for you; you name a role only after this tool has shown you its name. Use this tool to hand off a focused task, check its status, or stop it.
+		description: r#"Delegate work to installed or session-private tap roles. A role is a pre-built agent persona — its own system prompt, model, and tool kit. Start a named agent directly, or let Tap match the task when no role is specified. Use this tool to hand off a focused task, check its status, or stop it.
 
 When to use:
 - The current task fits an agent better than your generalist context (legal review, docker debugging, financial analysis, …).
@@ -62,8 +62,8 @@ Important: Every `run` call WITHOUT a `session` id starts a completely fresh age
 
 Matching:
 - `run` without `role` reads only `prompt` to match an agent, so the prompt must name the kind of work and the deliverable. The result names the role that took the task.
-- When no agent is matched, `run` returns an error, starts nothing, and lists the closest agents by name. If one of them covers the task, call `run` again with the same prompt and `role` set to that name. If none does, do the task with your own tools or report it. Do not rephrase the same task to force a match.
-- Pass `role` only with a name this tool returned: from create, in that list, or as the role of an earlier run. Never guess a name. No action lists every installed agent.
+- When the user or your instructions name a role, pass that exact name in `role`, even if Tap has never listed it or automatic matching failed. Tap checks whether you can reach it; report a rejection rather than substituting another agent or a shell command.
+- If automatic matching starts nothing, the closest names are diagnostic suggestions, not a list of permitted roles. Do not guess a role or rephrase the brief to force a match.
 
 Copies of yourself:
 - For a tap role, `role` set to your own name starts a fresh session of you: your prompt and tools, no memory of this conversation. Start several at once, each with a self-contained `prompt`.
@@ -74,7 +74,7 @@ Actions:
 - `create`     — define a private specialist for this session. Required: `name` (lowercase slug), `description` (one line), `system` (its system prompt). Optional: `model`, `tools` (see `tools`). Returns the role tag; start it with `run`. Creating the same name again replaces it. Do not create a role for ordinary one-off delegation.
 - `persist`    — save a role created in this session to the personal tap, so later sessions can run and match it. Saving again overwrites the earlier save. Required: `role` (the tag create returned).
 - `unpersist`  — delete a role you saved with persist from the personal tap; only roles in your own namespace. Required: `role`.
-- `run`        — match an agent to `prompt` and launch it in the background, or resume one. Required: `prompt`. Optional: `role` (start that agent without matching), `readonly` (true: the run may only use tools that cannot change state, and cannot delegate; default false), `session` (resume that run with its original role, workdir and readonly; `readonly: true` is refused for a run started writable), `workdir` (defaults to current cwd).
+- `run`        — match an agent to `prompt` and launch it in the background, or resume one. Required: `prompt`. Optional: `role` (start that agent without matching), `model` (override the child model), `effort` (override the child's reasoning effort), `readonly` (true: the run may only use tools that cannot change state, and cannot delegate; default false), `session` (resume that run with its original role, workdir and readonly; `readonly: true` is refused for a run started writable), `workdir` (defaults to current cwd).
 - `list`       — show every run in this session: id, role, status (running|done|failed|cancelled), start time, workdir.
 - `stop`       — cancel a running agent. Required: `session` (the id).
 - `send`       — queue a user message for a running agent's next available turn. Required: `session` (the run id) and `prompt`. Keeps the current task running; does not start or resume a run. For a finished run, use `run` with `session` instead. Workflows do not accept prompts.
@@ -94,11 +94,11 @@ Actions:
 				},
 				"role": {
 					"type": "string",
-					"description": "Agent to start for a new run, by the exact name this tool returned (e.g. 'developer'), or your own name to start a copy of yourself. Optional — omit it and the agent is matched from `prompt`. Ignored when resuming with `session` (the original role is kept). For persist and unpersist: the tag create returned."
+					"description": "Agent to start for a new run, by exact name (e.g. 'developer' when the user requests it; no prior lookup required), or your own name to start a copy of yourself. Optional — omit it and the agent is matched from `prompt`. Ignored when resuming with `session` (the original role is kept). For persist and unpersist: the tag create returned."
 				},
 				"session": {
 					"type": "string",
-					"description": "Run id (e.g. 'tap-developer-run3'). Required for stop or send. For run, supply this to resume an existing run instead of starting fresh."
+					"description": "Run id (e.g. 'tap-developer-red-door'). Required for stop or send. For run, supply this to resume an existing run instead of starting fresh."
 				},
 				"readonly": {
 					"type": "boolean",
@@ -122,7 +122,12 @@ Actions:
 				},
 				"model": {
 					"type": "string",
-					"description": "Optional model override for create."
+					"description": "Optional for create and run. Omit to use the default; override only if the user or instructions explicitly name a model."
+				},
+				"effort": {
+					"type": "string",
+					"enum": crate::config::ReasoningEffortConfig::ALL.map(|level| level.as_str()),
+					"description": "Reasoning effort of the started agent, optional for run. Omit to use the agent's configured default; override only if the user or instructions explicitly name an effort level. A resumed run keeps the level it started with unless this is given again."
 				},
 				"tools": {
 					"type": "array",
@@ -463,6 +468,49 @@ async fn handle_run(call: &McpToolCall, config: &Config) -> Result<McpToolResult
 		.and_then(|v| v.as_str())
 		.map(|s| s.trim().to_string())
 		.filter(|s| !s.is_empty());
+	let model = match call.parameters.get("model") {
+		None => None,
+		Some(serde_json::Value::String(name)) => {
+			let mut profile = config.model_profile.clone();
+			profile.model = name.clone();
+			if let Err(error) = profile.validate("tap run model") {
+				return Ok(McpToolResult::error(
+					call.tool_name.clone(),
+					call.tool_id.clone(),
+					error.to_string(),
+				));
+			}
+			Some(name.clone())
+		}
+		Some(_) => {
+			return Ok(McpToolResult::error(
+				call.tool_name.clone(),
+				call.tool_id.clone(),
+				"model: string required".into(),
+			));
+		}
+	};
+	let effort = match call.parameters.get("effort") {
+		None => None,
+		Some(serde_json::Value::String(level)) => match crate::config::ReasoningEffortConfig::parse(level) {
+			Some(effort) => Some(effort),
+			None => {
+				let levels = crate::config::ReasoningEffortConfig::ALL.map(|level| level.as_str());
+				return Ok(McpToolResult::error(
+					call.tool_name.clone(),
+					call.tool_id.clone(),
+					format!("effort: one of {}", levels.join(", ")),
+				));
+			}
+		},
+		Some(_) => {
+			return Ok(McpToolResult::error(
+				call.tool_name.clone(),
+				call.tool_id.clone(),
+				"effort: string required".into(),
+			));
+		}
+	};
 	let readonly = match call.parameters.get("readonly") {
 		None => false,
 		Some(serde_json::Value::Bool(readonly)) => *readonly,
@@ -640,6 +688,12 @@ async fn handle_run(call: &McpToolCall, config: &Config) -> Result<McpToolResult
 		id.clone(),
 		"--bound-tap".into(),
 	];
+	if let Some(model) = model {
+		acp_args.extend(["--model".into(), model]);
+	}
+	if let Some(effort) = effort {
+		acp_args.extend(["--effort".into(), effort.as_str().into()]);
+	}
 	if resume {
 		acp_args.extend(["--resume".into(), id.clone()]);
 	}
@@ -713,9 +767,7 @@ async fn handle_run(call: &McpToolCall, config: &Config) -> Result<McpToolResult
 				),
 				Err(e) => (
 					TapJobStatus::Failed,
-					format!(
-						"[Tap-run '{id_owned}' ({role_owned}) failed]\n\n{e:#}\n\nDo not relaunch this delegation unchanged: complete the task with the tools you have, or report the blocker."
-					),
+					format!("[Tap-run '{id_owned}' ({role_owned}) failed]\n\n{e:#}"),
 				),
 			};
 			crate::session::inbox::push_inbox_message(crate::session::inbox::InboxMessage {

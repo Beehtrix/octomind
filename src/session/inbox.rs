@@ -148,28 +148,54 @@ pub fn batch_starts_user_turn(batch: &[InboxMessage]) -> bool {
 	batch.first().is_some_and(|head| !head.source.is_system_managed())
 }
 
-/// Render an injected inbox message to stdout so the user sees what the AI
-/// is about to respond to. Mirrors the format of a user-typed prompt line
-/// (source-tagged) with the message content below if multi-line.
+/// Project runtime-owned envelopes for the terminal only. The model and
+/// structured clients still receive the original message.
+fn injection_display(msg: &InboxMessage) -> (String, &str) {
+	let mut label = msg.source.display_label();
+	let content = msg.content.as_str();
+	let (prefix, close) = match &msg.source {
+		InboxSource::BackgroundJob { .. } | InboxSource::BackgroundJobStatus { .. } => {
+			if let Some((open, body)) = crate::session::background_jobs::split_delivery(content) {
+				if open.contains(crate::session::background_jobs::DELIVERY_ERROR_ATTR) {
+					label.push_str(" · failed");
+				} else if let Some((_, seconds)) =
+					open.strip_suffix("\">").and_then(|s| s.rsplit_once(" elapsed_secs=\""))
+				{
+					label.push_str(&format!(" · pending ({seconds}s)"));
+				}
+				return (label, body);
+			}
+			return (label, content);
+		}
+		InboxSource::Skill { .. } => ("<skill name=\"", "\n</skill>"),
+		InboxSource::SkillValidator { .. } | InboxSource::GuardValidator { .. } => ("<validation ", "\n</validation>"),
+		_ => return (label, content),
+	};
+	let body = content
+		.strip_prefix(prefix)
+		.and_then(|s| s.split_once("\">\n"))
+		.and_then(|(_, rest)| rest.strip_suffix(close))
+		.unwrap_or(content);
+	(label, body)
+}
+
+/// Render the source separately so the first content line participates in Markdown layout.
 pub fn display_injected_input(msg: &InboxMessage, config: &crate::config::Config) {
-	use crate::session::chat::markdown::{is_markdown_content, MarkdownRenderer};
+	use crate::session::chat::markdown::{is_markdown_content, render_markdown};
 	use colored::Colorize;
 
 	let icon = msg.source.display_icon();
-	let label = msg.source.display_label();
-	let (first_line, body) = msg.content.split_once('\n').unwrap_or((&msg.content, ""));
-
-	println!("{} {} {}", icon, format!("[{label}]").bright_black(), first_line);
+	let (label, body) = injection_display(msg);
+	println!("{} {}", icon, format!("[{label}]").bold());
 	// An agent's report is markdown: render it the way an assistant reply is.
 	if config.enable_markdown_rendering && is_markdown_content(body) {
-		let theme = config.markdown_theme.parse().unwrap_or_default();
-		match MarkdownRenderer::with_theme(theme).render_and_print(body) {
-			Ok(()) => return,
-			Err(e) => crate::log_debug!("Injected message markdown rendering failed: {}", e),
+		if let Some(text) = render_markdown(body, &config.markdown_theme) {
+			print!("{}", text);
+			return;
 		}
 	}
 	for line in body.lines() {
-		println!("   {}", line);
+		println!("{}", line);
 	}
 }
 
@@ -289,34 +315,43 @@ pub fn push_monitor_message_for_session(
 	description: &str,
 	content: String,
 	max_batch_bytes: usize,
+	terminal: Option<&str>,
 ) {
 	let mut guard = INBOX.write().unwrap();
 	let Some(queue) = guard.as_mut().and_then(|registry| registry.get_mut(session_id)) else {
 		return;
 	};
-	if let Some(pending) = queue
+	let limit = max_batch_bytes.saturating_add(2048);
+	let pending = if let Some(pending) = queue
 		.messages
 		.iter_mut()
 		.find(|message| matches!(&message.source, InboxSource::Monitor { id: pending_id, .. } if pending_id == id))
 	{
-		append_monitor_content(&mut pending.content, &content, max_batch_bytes);
+		append_monitor_content(&mut pending.content, &content, limit);
+		pending
 	} else {
-		let mut content = content;
-		bound_monitor_content(&mut content, max_batch_bytes);
-		queue.messages.push_back(InboxMessage {
+		queue.messages.push_back_mut(InboxMessage {
 			source: InboxSource::Monitor {
 				id: id.to_string(),
 				description: description.to_string(),
 			},
 			content,
-		});
+		})
+	};
+	// A terminal notice must survive even when earlier output filled the delivery.
+	if let Some(status) = terminal {
+		let mut footer = format!("\nStatus: {status}");
+		bound_monitor_content(&mut footer, max_batch_bytes);
+		bound_monitor_content(&mut pending.content, limit - footer.len());
+		pending.content.push_str(&footer);
+	} else {
+		bound_monitor_content(&mut pending.content, limit);
 	}
 	queue.notify.notify_one();
 }
 
-fn append_monitor_content(existing: &mut String, addition: &str, max_batch_bytes: usize) {
+fn append_monitor_content(existing: &mut String, addition: &str, limit: usize) {
 	const MARKER: &str = "\n[additional monitor output omitted while this delivery was pending]";
-	let limit = max_batch_bytes.saturating_add(2048);
 	if existing.ends_with(MARKER) {
 		return;
 	}
@@ -351,9 +386,8 @@ fn append_monitor_content(existing: &mut String, addition: &str, max_batch_bytes
 	existing.push_str(MARKER);
 }
 
-fn bound_monitor_content(content: &mut String, max_batch_bytes: usize) {
+fn bound_monitor_content(content: &mut String, limit: usize) {
 	const MARKER: &str = "\n[monitor delivery truncated to its configured pending-message limit]";
-	let limit = max_batch_bytes.saturating_add(2048);
 	if content.len() <= limit {
 		return;
 	}
@@ -369,6 +403,16 @@ fn bound_monitor_content(content: &mut String, max_batch_bytes: usize) {
 // Consumer API
 // ---------------------------------------------------------------------------
 
+/// Drop queued injections and validator follow-ups for a revoked skill, not user input.
+pub(crate) fn remove_skill_messages(session_id: &str, skill: &str) {
+	let mut guard = INBOX.write().unwrap();
+	if let Some(queue) = guard.as_mut().and_then(|registry| registry.get_mut(session_id)) {
+		queue.messages.retain(|message| {
+			!matches!(&message.source, InboxSource::Skill { name } | InboxSource::SkillValidator { name } if name == skill)
+		});
+	}
+}
+
 /// Pop the next pending message for the current session, or `None` if empty.
 pub fn try_pop_inbox_message() -> Option<InboxMessage> {
 	let session_id = crate::session::context::current_session_id()?;
@@ -376,6 +420,17 @@ pub fn try_pop_inbox_message() -> Option<InboxMessage> {
 	let registry = guard.as_mut()?;
 	let queue = registry.get_mut(&session_id)?;
 	queue.messages.pop_front()
+}
+
+/// Whether a message shaped as the user's own words is queued for the session:
+/// one ends a `wait` the model is holding, and must not be held past.
+pub(crate) fn user_message_pending(session_id: &str) -> bool {
+	INBOX
+		.read()
+		.unwrap()
+		.as_ref()
+		.and_then(|registry| registry.get(session_id))
+		.is_some_and(|queue| queue.messages.iter().any(|message| !message.source.is_system_managed()))
 }
 
 /// Pop the next pending *system-managed* message for the current session — a
@@ -489,10 +544,16 @@ pub fn peek_inbox_preview(session_id: &str) -> Option<String> {
 /// `.await` the notify and be woken the moment a producer pushes a message.
 pub fn get_inbox_notify() -> Option<Arc<Notify>> {
 	let session_id = crate::session::context::current_session_id()?;
+	notify_for_session(&session_id)
+}
+
+/// The same wake-up by explicit session id, for code that holds a `wait` call
+/// and names the session rather than running inside its task-local scope.
+pub(crate) fn notify_for_session(session_id: &str) -> Option<Arc<Notify>> {
 	let guard = INBOX.read().unwrap();
 	guard
 		.as_ref()
-		.and_then(|r| r.get(&session_id))
+		.and_then(|r| r.get(session_id))
 		.map(|q| Arc::clone(&q.notify))
 }
 

@@ -382,6 +382,77 @@ fn preserves_active_skill_in_drain_range() {
 }
 
 #[test]
+fn compression_preserves_the_active_namespace_body_not_a_newer_same_name() {
+	use crate::session::context::{
+		cleanup_session, get_active_skills, register_active_skill, set_session_role, with_session_id_sync,
+	};
+
+	let sid = "compression-skill-provenance".to_string();
+	let mut mine = skill_msg("shared");
+	mine.content = "<skill name=\"shared\" tap_namespace=\"writer\">\nwriter body\n</skill>".into();
+	let mut foreign = skill_msg("shared");
+	foreign.content = "<skill name=\"shared\" tap_namespace=\"lawyer\">\nforeign body\n</skill>".into();
+	let messages = [
+		msg("system"),
+		mine.clone(),
+		foreign,
+		skill_msg("shared"),
+		skill_msg("local"),
+	];
+
+	register_active_skill(&sid, "shared", Some("writer"));
+	register_active_skill(&sid, "local", None);
+	set_session_role(&sid, "writer:draft");
+	let names = get_active_skills(&sid);
+	with_session_id_sync(sid.clone(), || {
+		let kept = collect_preserved_skills(&messages, 1, 4, &names);
+		assert_eq!(
+			kept.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+			[mine.content.as_str(), messages[4].content.as_str()]
+		);
+
+		// A role change invalidates even an active-name snapshot from before the fold.
+		set_session_role(&sid, "lawyer");
+		let kept = collect_preserved_skills(&messages, 1, 4, &names);
+		assert_eq!(kept.len(), 1);
+		assert_eq!(kept[0].content, messages[4].content);
+	});
+	cleanup_session(&sid);
+}
+
+#[test]
+fn compression_preserves_an_explicitly_loaded_foreign_skill() {
+	use crate::session::context::{
+		cleanup_session, get_active_skills, register_active_skill, set_session_role, with_session_id_sync,
+	};
+
+	// `/skill lawyer/contract` in a writer session: active under the reference, owned by lawyer.
+	let sid = "compression-foreign-explicit".to_string();
+	let mut foreign = skill_msg("lawyer/contract");
+	foreign.content = "<skill name=\"lawyer/contract\" tap_namespace=\"lawyer\">\ncontract body\n</skill>".into();
+	let stale = Message {
+		role: "user".to_string(),
+		content: "<skill name=\"contract\" tap_namespace=\"lawyer\">\nold body\n</skill>".to_string(),
+		..Default::default()
+	};
+	let messages = [msg("system"), stale, foreign.clone()];
+
+	register_active_skill(&sid, "lawyer/contract", Some("lawyer"));
+	set_session_role(&sid, "writer");
+	let names = get_active_skills(&sid);
+	with_session_id_sync(sid.clone(), || {
+		let kept = collect_preserved_skills(&messages, 1, 2, &names);
+		assert_eq!(
+			kept.len(),
+			1,
+			"the explicit load survives, the bare foreign body does not"
+		);
+		assert_eq!(kept[0].content, foreign.content);
+	});
+	cleanup_session(&sid);
+}
+
+#[test]
 fn drops_forgotten_skill_from_preservation() {
 	// Skill is in range but not in active list → must be dropped.
 	let messages = vec![
@@ -3127,7 +3198,7 @@ fn briefing_fold_job(ctx: super::FoldContext) -> super::FoldJob {
 #[tokio::test]
 #[serial_test::serial]
 async fn collect_fold_job_applies_a_fold_that_outlived_its_turn() {
-	let _data = crate::session::chat::test_support::DataDirGuard::new();
+	let _data = crate::directories::test_support::SharedDataDir::new();
 	let mut config = fold_config();
 	config.compression.attention.governance.enabled = true;
 	config.compression.attention.governance.verify_hash = true;
@@ -3382,7 +3453,7 @@ async fn finish_fold_forced_with_pact_applies_compacted_state() {
 #[tokio::test]
 #[serial_test::serial]
 async fn finish_fold_governance_only_applies_with_populated_evidence() {
-	let _data = crate::session::chat::test_support::DataDirGuard::new();
+	let _data = crate::directories::test_support::SharedDataDir::new();
 	let mut config = fold_config();
 	config.compression.attention.enabled = false;
 	config.compression.attention.governance.enabled = true;
@@ -3844,4 +3915,66 @@ async fn compaction_sends_nothing_without_a_plugin() {
 	super::send_compact_before(&mut session, true).await.unwrap();
 	super::send_compact_after(&session).await;
 	assert!(!crate::plugins::active("compact-no-plugin-unit"));
+}
+
+#[tokio::test]
+async fn confirmed_intermediate_plan_advance_checks_below_the_threshold_once() {
+	use crate::plugins::{apply::apply, Effects};
+	let (mut session, mut config) = session_past_the_fire_line().await;
+	config.compression.threshold = 140_000;
+	let id = format!("plan-compaction-{}", uuid::Uuid::new_v4());
+	session.session.info.name.clone_from(&id);
+	crate::session::context::with_session_id(id, async {
+		for (update, expected) in [
+			(json!({"action":"advance","summary":"no active plan"}), false),
+			(json!({"action":"start","title":"Ship","tasks":[{"title":"build","done_when":"built"},{"title":"verify","done_when":"checked"}]}), false),
+			(json!({"action":"revise","reason":"clarify the route","tasks":[{"title":"build","done_when":"built"},{"title":"verify","done_when":"checked"}]}), false),
+			(json!({"action":"advance","summary":"built"}), true),
+			(json!({"action":"advance","summary":"checked"}), false),
+			(json!({"action":"finish","summary":"done"}), false),
+		] {
+			apply(&mut session, Effects { plan: Some(serde_json::from_value(update).unwrap()), ..Default::default() }).await.unwrap();
+			assert_eq!(super::should_check_compression(&mut session,&config).await.0,expected);
+			assert!(!super::should_check_compression(&mut session,&config).await.0);
+		}
+	}).await;
+}
+
+#[tokio::test]
+async fn plan_advance_hint_respects_switches_cooldown_and_new_user_turns() {
+	let (mut session, mut config) = session_past_the_fire_line().await;
+	let ordinary_threshold = config.compression.threshold;
+	config.compression.threshold = 140_000;
+	session.plan_boundary_pending = true;
+	assert!(super::replaces_prefix_on_next_request(&session, &config, false));
+	assert!(!super::replaces_prefix_on_next_request(&session, &config, true));
+
+	config.compression.plan = false;
+	assert!(!super::replaces_prefix_on_next_request(&session, &config, false));
+	assert!(!super::should_check_compression(&mut session, &config).await.0);
+	assert!(!session.plan_boundary_pending);
+
+	// Opt-out disables only the new timing hint, not normal compaction.
+	config.compression.threshold = ordinary_threshold;
+	assert!(super::should_check_compression(&mut session, &config).await.0);
+	config.compression.plan = true;
+	config.compression.threshold = 0;
+	session.plan_boundary_pending = true;
+	assert!(!super::should_check_compression(&mut session, &config).await.0);
+
+	config.compression.threshold = 140_000;
+	session.fold_cooldown_until_call = session.session.info.total_api_calls + 5;
+	session.plan_boundary_pending = true;
+	assert!(!super::replaces_prefix_on_next_request(&session, &config, false));
+	let (_tx, rx) = tokio::sync::watch::channel(false);
+	assert!(
+		!super::check_and_compress_conversation(&mut session, &config, rx, CompressionTrigger::Automatic)
+			.await
+			.unwrap()
+	);
+	assert!(!session.plan_boundary_pending);
+
+	session.plan_boundary_pending = true;
+	session.add_user_message("Handle a new task.").unwrap();
+	assert!(!session.plan_boundary_pending);
 }

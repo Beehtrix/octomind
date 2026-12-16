@@ -17,6 +17,7 @@
 //! session-scoped and parallel tests never share state.
 
 use super::*;
+use crate::directories::test_support::SharedDataDir;
 
 fn test_config() -> crate::config::Config {
 	toml::from_str(include_str!("../../../../config-templates/default.toml")).expect("default config")
@@ -304,28 +305,6 @@ async fn idle_add_with_description_echoes_it_in_the_response() {
 	.await;
 }
 
-/// Point `OCTOMIND_DATA_DIR` at `path` for the duration of a test.
-struct DataDirAt {
-	previous: Option<std::ffi::OsString>,
-}
-
-impl DataDirAt {
-	fn new(path: std::path::PathBuf) -> Self {
-		let previous = std::env::var_os("OCTOMIND_DATA_DIR");
-		std::env::set_var("OCTOMIND_DATA_DIR", path);
-		Self { previous }
-	}
-}
-
-impl Drop for DataDirAt {
-	fn drop(&mut self) {
-		match self.previous.take() {
-			Some(v) => std::env::set_var("OCTOMIND_DATA_DIR", v),
-			None => std::env::remove_var("OCTOMIND_DATA_DIR"),
-		}
-	}
-}
-
 #[tokio::test]
 #[serial]
 async fn add_survives_an_unloggable_snapshot_in_a_blocked_data_dir() {
@@ -333,7 +312,7 @@ async fn add_survives_an_unloggable_snapshot_in_a_blocked_data_dir() {
 	let tmp = tempfile::tempdir().expect("tempdir");
 	let blocker = tmp.path().join("blocker");
 	std::fs::write(&blocker, "not a directory").expect("write blocker");
-	let _guard = DataDirAt::new(blocker.join("nested"));
+	let _guard = SharedDataDir::at(&blocker.join("nested"));
 
 	let sid = unique_session("blocked");
 	crate::session::context::with_session_id(sid, async {
@@ -359,7 +338,7 @@ async fn add_survives_an_unloggable_snapshot_in_a_blocked_data_dir() {
 #[serial]
 async fn restore_replays_the_latest_snapshot_into_a_new_session() {
 	let tmp = tempfile::tempdir().expect("tempdir");
-	let _guard = DataDirAt::new(tmp.path().to_path_buf());
+	let _guard = SharedDataDir::at(tmp.path());
 
 	// Session one schedules something — the snapshot lands in its log.
 	let writer = unique_session("writer");
@@ -401,4 +380,42 @@ async fn restore_replays_the_latest_snapshot_into_a_new_session() {
 	.await;
 
 	crate::session::context::cleanup_session(&writer);
+}
+
+#[tokio::test]
+async fn test_edit_idle_entry_summary_does_not_claim_a_time_or_zero_interval() {
+	crate::session::context::with_session_id("sched-test-edit-idle-summary".to_string(), async {
+		let added = execute_schedule_tool(&call(serde_json::json!({
+			"command": "add",
+			"message": "poll status",
+			"every": "idle"
+		})))
+		.await
+		.expect("add repeating idle");
+		assert!(!added.is_error(), "add failed: {}", added.extract_content());
+		let id = extract_id(&added.extract_content());
+
+		let edited = execute_schedule_tool(&call(serde_json::json!({
+			"command": "edit",
+			"id": id,
+			"description": "status poll"
+		})))
+		.await
+		.expect("edit");
+		assert!(!edited.is_error(), "edit failed: {}", edited.extract_content());
+		let content = edited.extract_content();
+		assert!(content.contains("fires when idle"), "summary: {content}");
+		assert!(content.contains("repeats every idle"), "summary: {content}");
+		assert!(!content.contains("0s"), "summary: {content}");
+		assert!(!content.contains("fires at"), "summary: {content}");
+
+		let removed = execute_schedule_tool(&call(serde_json::json!({
+			"command": "remove",
+			"id": id
+		})))
+		.await
+		.expect("remove");
+		assert!(!removed.is_error());
+	})
+	.await;
 }

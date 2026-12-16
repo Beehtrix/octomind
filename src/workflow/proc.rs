@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::websocket::ServerMessage;
+use crate::protocol::ServerMessage;
 
 /// Result of one `octomind run` invocation.
 ///
@@ -76,7 +76,9 @@ pub enum RunOutcome {
 		code: Option<i32>,
 		stderr_tail: String,
 	},
-	Timeout(Duration),
+	/// Carries the stats streamed before the deadline: the step already
+	/// spent that cost even though it never finished.
+	Timeout(StepStats),
 	/// `stderr_tail` is empty when the failure happened before the child was
 	/// spawned (e.g. `current_exe()` lookup failed).
 	SpawnError {
@@ -109,6 +111,10 @@ pub struct RunStepArgs {
 	pub spinner: Option<ProgressBar>,
 	pub wf_start: Instant,
 	pub prior_cost: f64,
+	/// Cost the named session had already reported before this turn (0 for a
+	/// fresh session). `Cost` frames are cumulative, and this share is already
+	/// part of `prior_cost`.
+	pub session_base_cost: f64,
 	pub prior_tools: u64,
 }
 
@@ -164,6 +170,7 @@ pub async fn run_step(args: RunStepArgs) -> RunOutcome {
 		spinner,
 		wf_start,
 		prior_cost,
+		session_base_cost,
 		prior_tools,
 	} = args;
 
@@ -242,16 +249,19 @@ pub async fn run_step(args: RunStepArgs) -> RunOutcome {
 		buf
 	});
 
+	// Kept outside `collect` so a timeout, which drops the future, still
+	// reports the cost/tokens folded in before the deadline.
+	let mut stats = StepStats::default();
 	let collect = async {
-		let mut stats = StepStats::default();
+		let stats = &mut stats;
 		let mut lines = reader.lines();
 		while let Ok(Some(line)) = lines.next_line().await {
-			if let Some(msg) = fold_stream_line(&line, &mut stats) {
+			if let Some(msg) = fold_stream_line(&line, stats) {
 				if let Some(sp) = &spinner {
 					if let Some(line) = render_event_oneline(&msg) {
 						let agg = fmt_aggregate(
 							wf_start.elapsed(),
-							prior_cost + stats.cost,
+							prior_cost + (stats.cost - session_base_cost).max(0.0),
 							prior_tools + stats.tool_count,
 						);
 						sp.set_message(format!("{line}   {agg}"));
@@ -262,9 +272,7 @@ pub async fn run_step(args: RunStepArgs) -> RunOutcome {
 			}
 		}
 
-		let status = child.wait().await.context("wait failed")?;
-		stats.duration = started.elapsed();
-		Ok::<_, anyhow::Error>((status, stats))
+		child.wait().await.context("wait failed")
 	};
 
 	let result = if timeout_secs == 0 {
@@ -279,7 +287,8 @@ pub async fn run_step(args: RunStepArgs) -> RunOutcome {
 				drop(tree);
 				let _ = child.wait().await;
 				stderr_task.abort();
-				return RunOutcome::Timeout(started.elapsed());
+				stats.duration = started.elapsed();
+				return RunOutcome::Timeout(stats);
 			}
 		}
 	};
@@ -294,8 +303,9 @@ pub async fn run_step(args: RunStepArgs) -> RunOutcome {
 		sp.finish_and_clear();
 	}
 
+	stats.duration = started.elapsed();
 	match result {
-		Ok((status, stats)) => {
+		Ok(status) => {
 			if !status.success() {
 				RunOutcome::NonZero {
 					stats,

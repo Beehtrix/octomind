@@ -144,29 +144,6 @@ struct RefreshState {
 const AGENTS_DIR: &str = "agents";
 const SKILLS_DIR: &str = "skills";
 
-/// A skill directory of a tap and the agent it belongs to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TapSkillDir {
-	/// The namespace that owns the skill by location (`agents/<ns>/skills/`): its base agent
-	/// and every variant. `None` for a shared skill (`skills/`), bound through its `domains:`.
-	pub owner: Option<String>,
-	pub dir: PathBuf,
-}
-
-/// The subdirectories of `dir` by name; none when `dir` is missing or unreadable.
-fn sorted_subdirs(dir: &Path) -> Vec<PathBuf> {
-	let Ok(entries) = fs::read_dir(dir) else {
-		return Vec::new();
-	};
-	let mut dirs: Vec<PathBuf> = entries
-		.flatten()
-		.map(|entry| entry.path())
-		.filter(|path| path.is_dir())
-		.collect();
-	dirs.sort();
-	dirs
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tap {
 	/// Tap name in `user/repo` format.
@@ -283,16 +260,35 @@ impl Tap {
 		Ok(manifests)
 	}
 
-	/// Every skill directory of this tap with the namespace that owns it: `Some(ns)` for
-	/// `agents/<ns>/skills/<skill>/`, `None` for the shared `skills/<skill>/`. Order is
-	/// fixed: shared skills first, then namespaces by name, each namespace's skills by name.
-	pub fn skill_dirs(&self) -> Result<Vec<TapSkillDir>> {
-		let root = self.local_dir()?;
-		let mut skills: Vec<TapSkillDir> = sorted_subdirs(&root.join(SKILLS_DIR))
-			.into_iter()
-			.map(|dir| TapSkillDir { owner: None, dir })
+	/// Skill directories owned by this exact namespace, in name order. A variant-only
+	/// namespace can own skills, but the old tap-wide `skills/` directory cannot.
+	pub fn skill_dirs(&self, namespace: &str) -> Result<Vec<PathBuf>> {
+		let agents = self.agents_dir()?;
+		// The tap itself may be a local symlink, but links inside it must not transfer ownership.
+		if !agents.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+			|| !self
+				.agent_manifests()?
+				.iter()
+				.any(|(tag, _)| namespace_of(tag) == namespace)
+		{
+			return Ok(Vec::new());
+		}
+		let root = agents.join(namespace).join(SKILLS_DIR);
+		if !root.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+			return Ok(Vec::new());
+		}
+		let mut dirs: Vec<_> = fs::read_dir(root)?
+			.flatten()
+			.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+			.map(|entry| entry.path())
 			.collect();
-		// Sorted by tag, `ab:x` can fall behind `ab-c`, so a namespace must be sorted to dedup.
+		dirs.sort();
+		Ok(dirs)
+	}
+
+	/// The namespaces of this tap that can own skills (see skill_dirs), each once, in
+	/// name order. Manifests sort by tag, where `a`, `a-b` and `a:variant` do not group.
+	pub fn skill_namespaces(&self) -> Result<Vec<String>> {
 		let mut namespaces: Vec<String> = self
 			.agent_manifests()?
 			.iter()
@@ -300,14 +296,7 @@ impl Tap {
 			.collect();
 		namespaces.sort();
 		namespaces.dedup();
-		for namespace in namespaces {
-			let owned = sorted_subdirs(&self.agents_dir()?.join(&namespace).join(SKILLS_DIR));
-			skills.extend(owned.into_iter().map(|dir| TapSkillDir {
-				owner: Some(namespace.clone()),
-				dir,
-			}));
-		}
-		Ok(skills)
+		Ok(namespaces)
 	}
 
 	/// Returns the deps directory path for this tap.
@@ -388,14 +377,15 @@ fn refresh_due(tap_dir: &Path, stamp: &str) -> bool {
 	}
 }
 
-/// Expand a path that may contain `~` or `./`.
+/// Expand a path that may start with `~/`; any relative path is resolved against the
+/// current directory, so a symlink to it does not depend on where the link lives.
 fn expand_path(path: &str) -> Result<PathBuf> {
 	if let Some(stripped) = path.strip_prefix("~/") {
 		let home = dirs::home_dir().context("Cannot determine home directory")?;
 		Ok(home.join(stripped))
-	} else if let Some(stripped) = path.strip_prefix("./") {
+	} else if Path::new(path).is_relative() {
 		let cwd = std::env::current_dir().context("Cannot determine current directory")?;
-		Ok(cwd.join(stripped))
+		Ok(cwd.join(path.strip_prefix("./").unwrap_or(path)))
 	} else {
 		Ok(PathBuf::from(path))
 	}
@@ -740,7 +730,7 @@ pub fn fetch_workflow(name: &str) -> Result<(String, String)> {
 ///
 /// Format: `user/repo` or `user/repo /path/to/local`
 pub fn add_tap(arg: &str) -> Result<()> {
-	let tap = parse_tap_arg(arg)?;
+	let mut tap = parse_tap_arg(arg)?;
 
 	if tap.name == built_in_tap()?.name {
 		anyhow::bail!(
@@ -762,6 +752,11 @@ pub fn add_tap(arg: &str) -> Result<()> {
 		if !target.exists() {
 			anyhow::bail!("Local tap directory does not exist: {}", target.display());
 		}
+		// Record where the tap really points, so `octomind tap` lists the absolute path.
+		let absolute = target
+			.to_str()
+			.context(format!("Local tap path is not valid UTF-8: {}", target.display()))?
+			.to_string();
 		// Create parent dirs (e.g. ~/.local/share/octomind/taps/user/)
 		if let Some(parent) = tap_dir.parent() {
 			fs::create_dir_all(parent).context(format!("Failed to create tap parent dir: {}", parent.display()))?;
@@ -784,6 +779,7 @@ pub fn add_tap(arg: &str) -> Result<()> {
 			target.display()
 		))?;
 		crate::log_info!("Symlinked tap {} -> {}", tap.name, target.display());
+		tap.local_path = Some(absolute);
 	} else {
 		// GitHub tap: clone or update
 		if !tap_dir.exists() {

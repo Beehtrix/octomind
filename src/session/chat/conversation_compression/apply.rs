@@ -190,7 +190,7 @@ fn build_continuation_content(
 	// compaction). This is read straight from the registry, not left to the
 	// summarizer. Empty outside a live session (e.g. in unit tests).
 	let jobs_block = {
-		let pending = crate::session::shell_jobs::pending_labels();
+		let pending = crate::session::background_jobs::pending_labels();
 		if pending.is_empty() {
 			String::new()
 		} else {
@@ -369,7 +369,7 @@ pub(super) async fn apply_compression(
 		})?)
 		.map(crate::session::anchor::task_sig);
 
-	let compression_id = crate::mcp::core::plan::compression::get_compression_id();
+	let compression_id = crate::mcp::core::plan::compression::get_compression_id(&session.session.info.name)?;
 	let (archive_bundle, archive_fallback_reason) = if let Some(pact) = pact {
 		let archive_result = {
 			let drained = &session.session.messages[start_idx + 1..=end_idx];
@@ -941,6 +941,11 @@ pub(super) fn collect_preserved_skills(
 		return Vec::new();
 	}
 
+	let active_tap_skills = crate::session::context::current_session_id()
+		.map(|sid| crate::session::context::active_tap_skills(&sid))
+		.unwrap_or_default();
+	let namespace = crate::session::context::current_session_domain();
+
 	// Walk the range once, recording the last index per skill name.
 	// Using a Vec<(name, idx)> to preserve insertion order of first-seen names
 	// while still letting us update the idx to the latest occurrence.
@@ -959,6 +964,20 @@ pub(super) fn collect_preserved_skills(
 			None => continue,
 		};
 		if !active_skill_names.iter().any(|n| n == &name) {
+			continue;
+		}
+		let owner = active_tap_skills
+			.iter()
+			.find(|(skill, _)| skill == &name)
+			.map(|(_, ns)| ns.as_str());
+		// Another namespace's skill is active as its explicit `<namespace>/<name>` reference
+		// and survives the fold; a bare name under a foreign owner is cross-namespace
+		// state a role change has left behind.
+		let explicit =
+			crate::mcp::runtime::skill::qualified_skill_reference(&name).is_some_and(|(ns, _)| Some(ns) == owner);
+		if crate::mcp::runtime::skill::message_tap_namespace(&msg.content) != owner
+			|| owner.is_some_and(|owner| Some(owner) != namespace.as_deref() && !explicit)
+		{
 			continue;
 		}
 		let idx = range_start + offset;

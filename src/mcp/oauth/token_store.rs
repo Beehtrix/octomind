@@ -19,16 +19,14 @@
 //! mode 0600) replaced atomically via temp-file + rename: cross-platform, works
 //! headless (no system keychain / dbus / Secret Service), and — unlike SQLite
 //! in WAL mode — safe on an NFS-mounted home. Tokens are keyed per MCP server
-//! name. Cross-process writes are last-writer-wins: the rename keeps the file
-//! always valid, and a lost update at worst forces one extra re-auth.
+//! name. A stable sibling lock serializes read-modify-write across processes.
 
-use anyhow::{anyhow, Context, Result};
-use serde::de::DeserializeOwned;
+use crate::utils::atomic_file::{self, read_json_map, write_json_map};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::fs::File;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TokenMetadata {
@@ -51,12 +49,21 @@ pub enum TokenStoreError {
 	CredentialStoreError(#[from] anyhow::Error),
 	#[error("Token is expired")]
 	Expired,
-	#[error("Token serialization failed: {0}")]
-	SerializationError(#[from] serde_json::Error),
 }
 
-/// Serializes in-process read-modify-write cycles on the keystore file.
-static FILE_LOCK: Mutex<()> = Mutex::new(());
+async fn lock_file(name: String) -> Result<File> {
+	// Resolve on the calling thread: the test override of `keystore_path`
+	// (`tests::test_keystore_path`) is thread-local, so the blocking task must
+	// never resolve the path itself.
+	let path = keystore_path()?.with_file_name(name);
+	tokio::task::spawn_blocking(move || atomic_file::lock(&path)).await?
+}
+
+pub(super) async fn lock_server(server_name: &str) -> Result<File> {
+	use sha2::{Digest, Sha256};
+	let key = hex::encode(Sha256::digest(server_name.as_bytes()));
+	lock_file(format!("oauth-{key}.lock")).await
+}
 
 const REGISTRATIONS_FILE: &str = "client-registrations.json";
 
@@ -73,49 +80,6 @@ fn keystore_path() -> Result<PathBuf> {
 	}
 }
 
-fn read_all<T: DeserializeOwned>(path: &Path) -> Result<HashMap<String, T>, TokenStoreError> {
-	match std::fs::read_to_string(path) {
-		// A corrupt file surfaces as SerializationError — it must not silently
-		// degrade into an endless re-auth loop.
-		Ok(json) => Ok(serde_json::from_str(&json)?),
-		// No file yet — not an error, just no tokens stored.
-		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
-		Err(e) => Err(TokenStoreError::CredentialStoreError(anyhow!(
-			"failed to read keystore {}: {e}",
-			path.display()
-		))),
-	}
-}
-
-/// Atomically replace the keystore: write a private (0600) temp file in the
-/// same directory, then rename over the target. Rename is atomic on POSIX and
-/// on NFS, so readers never observe a partial file.
-fn write_all<T: Serialize>(path: &Path, records: &HashMap<String, T>) -> Result<()> {
-	let json = serde_json::to_string_pretty(records)?;
-	let dir = path.parent().context("keystore path has no parent")?;
-	std::fs::create_dir_all(dir)?;
-	let tmp = dir.join(format!(".keystore.{}.tmp", std::process::id()));
-
-	let mut opts = std::fs::OpenOptions::new();
-	opts.write(true).create_new(true);
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::OpenOptionsExt;
-		opts.mode(0o600);
-	}
-	// create_new never follows a pre-existing symlink; a leftover temp file
-	// from a crashed process is removed first.
-	let _ = std::fs::remove_file(&tmp);
-	let mut file = opts
-		.open(&tmp)
-		.with_context(|| format!("failed to create {}", tmp.display()))?;
-	file.write_all(json.as_bytes())?;
-	file.sync_all()?;
-	drop(file);
-	std::fs::rename(&tmp, path).with_context(|| format!("failed to replace keystore {}", path.display()))?;
-	Ok(())
-}
-
 pub async fn save_token(server_name: &str, metadata: &TokenMetadata) -> Result<()> {
 	crate::log_debug!(
 		"🔍 SAVE_TOKEN: server_name='{}', token_prefix='{}...'",
@@ -123,17 +87,17 @@ pub async fn save_token(server_name: &str, metadata: &TokenMetadata) -> Result<(
 		metadata.access_token.chars().take(10).collect::<String>()
 	);
 	let path = keystore_path()?;
-	let _guard = FILE_LOCK.lock().unwrap();
-	let mut tokens: HashMap<String, TokenMetadata> = read_all(&path)?;
+	let _guard = lock_file("keystore.lock".into()).await?;
+	let mut tokens: HashMap<String, TokenMetadata> = read_json_map(&path)?;
 	tokens.insert(server_name.to_string(), metadata.clone());
-	write_all(&path, &tokens)?;
+	write_json_map(&path, &tokens)?;
 	crate::log_debug!("✅ SAVE_TOKEN: stored token for server '{}'", server_name);
 	Ok(())
 }
 
 pub async fn load_token(server_name: &str) -> TokenResult {
 	let path = keystore_path().map_err(TokenStoreError::CredentialStoreError)?;
-	let tokens: HashMap<String, TokenMetadata> = read_all(&path)?;
+	let tokens: HashMap<String, TokenMetadata> = read_json_map(&path)?;
 	match tokens.get(server_name).cloned() {
 		Some(metadata) => {
 			crate::log_debug!(
@@ -159,15 +123,26 @@ pub async fn clear_token(
 ) -> Result<()> {
 	if revoke {
 		if let (Some(url), Some(cid), Some(secret)) = (token_url, client_id, client_secret) {
-			let _ = revoke_token(url, cid, secret, server_name).await;
+			// RFC 7009 revokes the token the provider issued, so it must be read before the
+			// entry is removed; a refresh token revokes the whole grant. Nothing stored means
+			// nothing to revoke, and an empty token is never posted.
+			if let Some(metadata) = load_token(server_name).await.ok().flatten() {
+				let (token, hint) = match metadata.refresh_token.as_deref() {
+					Some(refresh) if !refresh.is_empty() => (refresh, "refresh_token"),
+					_ => (metadata.access_token.as_str(), "access_token"),
+				};
+				if !token.is_empty() {
+					let _ = revoke_token(url, cid, secret, token, hint).await;
+				}
+			}
 		}
 	}
 
 	let path = keystore_path()?;
-	let _guard = FILE_LOCK.lock().unwrap();
-	let mut tokens: HashMap<String, TokenMetadata> = read_all(&path)?;
+	let _guard = lock_file("keystore.lock".into()).await?;
+	let mut tokens: HashMap<String, TokenMetadata> = read_json_map(&path)?;
 	if tokens.remove(server_name).is_some() {
-		write_all(&path, &tokens)?;
+		write_json_map(&path, &tokens)?;
 	}
 
 	tracing::debug!("Cleared OAuth token for server: {}", server_name);
@@ -196,25 +171,25 @@ fn registrations_path() -> Result<PathBuf> {
 
 pub async fn save_registration(server_name: &str, registration: &ClientRegistration) -> Result<()> {
 	let path = registrations_path()?;
-	let _guard = FILE_LOCK.lock().unwrap();
-	let mut registrations: HashMap<String, ClientRegistration> = read_all(&path)?;
+	let _guard = lock_file("keystore.lock".into()).await?;
+	let mut registrations: HashMap<String, ClientRegistration> = read_json_map(&path)?;
 	registrations.insert(server_name.to_string(), registration.clone());
-	write_all(&path, &registrations)?;
+	write_json_map(&path, &registrations)?;
 	crate::log_debug!("Stored client registration for server '{}'", server_name);
 	Ok(())
 }
 
 pub async fn load_registration(server_name: &str) -> Result<Option<ClientRegistration>> {
-	let registrations: HashMap<String, ClientRegistration> = read_all(&registrations_path()?)?;
+	let registrations: HashMap<String, ClientRegistration> = read_json_map(&registrations_path()?)?;
 	Ok(registrations.get(server_name).cloned())
 }
 
 pub async fn clear_registration(server_name: &str) -> Result<()> {
 	let path = registrations_path()?;
-	let _guard = FILE_LOCK.lock().unwrap();
-	let mut registrations: HashMap<String, ClientRegistration> = read_all(&path)?;
+	let _guard = lock_file("keystore.lock".into()).await?;
+	let mut registrations: HashMap<String, ClientRegistration> = read_json_map(&path)?;
 	if registrations.remove(server_name).is_some() {
-		write_all(&path, &registrations)?;
+		write_json_map(&path, &registrations)?;
 		crate::log_debug!("Cleared client registration for server '{}'", server_name);
 	}
 	Ok(())
@@ -256,11 +231,18 @@ fn build_form_body(params: &[(&str, &str)]) -> String {
 		.join("&")
 }
 
-async fn revoke_token(token_url: &str, client_id: &str, client_secret: &str, token: &str) -> Result<()> {
+async fn revoke_token(
+	token_url: &str,
+	client_id: &str,
+	client_secret: &str,
+	token: &str,
+	token_type_hint: &str,
+) -> Result<()> {
 	let client = reqwest::Client::new();
 
 	let params = [
 		("token", token),
+		("token_type_hint", token_type_hint),
 		("client_id", client_id),
 		("client_secret", client_secret),
 	];

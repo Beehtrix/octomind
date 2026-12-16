@@ -195,7 +195,7 @@ octomind run --model cli:codex/gpt-5
 | `OCTOMIND_PANEL_URL` | Read when constructing login links; replaces the prefix before `/app` with the configured panel URL. Unset, or URLs without `/app`, remain unchanged. |
 | `OCTOMIND_MEDIA_ROOT` | Read per attachment resolution; directory the WebSocket server searches for exactly one attachment file whose name starts with `<id>.`. Default: `/home/octo/.octomind/media`. See [WebSocket Server](../integration/01-websocket-server.md). |
 | `OCTOMIND_SHARE_URL` | Read when sharing/analyzing; base URL of the web viewer used by `/share` (upload endpoint) and `/analyze` (viewer link). Defaults to `https://octomind.run`. Override only when pointing at a self-hosted instance or a local dev server. |
-| `OCTOMIND_TELEMETRY` | Read at telemetry initialization. Set to `0`/`false`/`off`/`no` to disable anonymous usage telemetry for this run, or to any other value to force it on regardless of the config. Unset = follow `telemetry` in the config (default on). See [Telemetry](#telemetry). |
+| `OCTOMIND_TELEMETRY` | Read at telemetry initialization. Set to `0`/`false`/`off`/`no` to disable anonymous usage telemetry for this run, to `log` to print the payload to stderr instead of sending it, or to any other value to force it on regardless of the config. Unset = follow `telemetry` in the config (default on). See [Telemetry](#telemetry). |
 | `DO_NOT_TRACK` | The cross-tool opt-out standard ([consoledonottrack.com](https://consoledonottrack.com)). Read at telemetry initialization. Any trimmed value other than empty/`0`/`false` (case-insensitive for `false`) disables telemetry, and is honoured **before** `OCTOMIND_TELEMETRY` and the config. |
 | `RUST_LOG` | Tracing filter (standard `tracing`/`env_logger` syntax, e.g. `RUST_LOG=debug` or `RUST_LOG=octomind=debug`). At logging initialization in CLI mode (including `run --daemon`), setting it turns on the stderr tracing subscriber (unset = only the colored log macros, no tracing emitted). In ACP/WebSocket modes it overrides the `log_level`-derived filter for the per-mode debug log file. |
 
@@ -217,19 +217,35 @@ OCTOMIND_SKILLS=code-review OCTOMIND_CAPABILITIES=filesystem octomind run develo
 
 ## Telemetry
 
-Octomind reports anonymous usage so the CLI can be shaped by evidence rather than guesses. It is **on by default and
-prints nothing** — turn it off with `DO_NOT_TRACK=1`, `OCTOMIND_TELEMETRY=0`, or `telemetry = false` in the config.
+Octomind reports anonymous usage so the CLI can be shaped by evidence rather than guesses. It is **on by default** —
+turn it off with `DO_NOT_TRACK=1`, `OCTOMIND_TELEMETRY=0`, or `telemetry = false` in the config.
 Opting out is local and instant: no request is made to announce it, and nothing is buffered.
 
-**What is sent** — a `start` row per invocation, a `session` row from instrumented session/workflow exit paths, and an
-`error` row when a command fails:
+The first run whose stderr is a terminal prints a three-line notice once: what is sent, how to turn it off, and how to
+see the payload. A file named `telemetry-notice` in the config directory records that it was shown.
+
+To see exactly what would be sent, run any command with `OCTOMIND_TELEMETRY=log`. The JSON payload is printed to
+stderr at exit and no request is made. `DO_NOT_TRACK=1` still wins: with it set, nothing is recorded or printed.
+
+**What is sent** — a `start` row per invocation, a `session` row when a session or workflow ends, and an `error` row
+when a command fails or the program panics:
 
 - subcommand name and the long flag **names** used (never their values)
-- CLI version, OS, architecture, install source (brew/cargo/docker/source/binary)
+- CLI version, OS, architecture, install source (brew/cargo/docker/source/binary), release variant
+  (`full`, `tui`, `server`, `headless`), whether it runs inside WSL, and how many plugins the config turns on
 - whether the run is interactive, in CI, signed in, or a first run
 - session shape: agent tag, provider and model id, duration, turns, tool-call
-  count, token counts, cost, compression count, MCP server count, outcome, resume/sandbox flags, and
-  how many times you interrupted it with Ctrl+C
+  count, token counts (input, output, cache read, cache write, reasoning, saved by compression), cost, compression
+  count, MCP server count, resume/sandbox/read-only flags, and how many times you interrupted it with Ctrl+C
+- how the session ended: `ok`, `stopped` when a spending threshold ended it, or `error` with a fixed kind (the
+  provider kinds below, or `io`, `parse`, `other`). Only a piped run and a workflow are filed as `error`: an
+  interactive, ACP or WebSocket session outlives a failed turn, which is counted in the provider failures instead
+- time spent waiting for the model, time spent running tools, and the number and total time of the turns you started
+- how many sub-agent runs the session started
+- **counts** of these events inside a session, under fixed names: a sub-agent served in this process or started as a
+  process, an MCP server that failed to start, a tool call a guardrail refused, a guardrail hook or validator whose
+  output reached the model, a skill validation script that failed, a skill or capability activated, a turn ended by the
+  identical-rounds limit, and an empty model reply that was asked for again
 - per-tool call **counts**, per-tool failure **counts**, and per-slash-command
   **counts**. Built-in tool names are sent as themselves; every other (MCP) tool
   is reduced to a fixed category such as `ext:github`, because MCP tool names
@@ -238,23 +254,29 @@ Opting out is local and instant: no request is made to announce it, and nothing 
   `context_length`, `server`, `timeout`, `network`) — counts only, never the
   provider's message
 - for `octomind workflow`: the workflow's declared `name` (the label inside the
-  file, never the path it was loaded from), step count and totals
+  file, never the path it was loaded from), step count, totals and whether it failed
+- for a panic: the place in Octomind's own source where it was raised, as a source file and line such as
+  `src/acp/hosted.rs:332` (for a dependency, `tokio-1.54.1/src/runtime/park.rs:7`), with the subcommand and the
+  time since start. The panic message is not sent
 - a random local install id, generated on your machine, tied to no identity. If
   you are signed in, the event is attributed to your account.
 
 **What is never sent** — your code, prompts, model responses, file paths, tool arguments, shell commands, environment
 values, repository names or remotes, and error messages. Failures are reported only as a fixed slug (`network`,
-`timeout`, `io`, `parse`, `other`).
+`timeout`, `io`, `parse`, `panic`, `other`); a panic adds the source location described above.
 
 The exact wire keys are:
 
 | Object | Keys |
 |---|---|
 | Batch | `v`, `machine_id`, `version`, `os`, `arch`, `install`, `events` |
-| Event identity | `name`, `ts`, `command`, `flags`, `kind`, `agent`, `provider`, `model`, `outcome`, `error_kind` |
-| Event measurements | `duration_ms`, `turns`, `tool_calls`, `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_reasoning`, `cost_micro`, `compressions`, `mcp_servers`, `cancels` |
-| Event counts | `tools`, `tool_errors`, `commands`, `api_errors` |
-| Event state | `resumed`, `sandbox`, `tty`, `ci`, `signed_in`, `first_run` |
+| Event identity | `name`, `ts`, `command`, `flags`, `kind`, `agent`, `provider`, `model`, `outcome`, `error_kind`, `location` |
+| Event measurements | `duration_ms`, `turns`, `tool_calls`, `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_reasoning`, `cost_micro`, `compressions`, `mcp_servers`, `api_ms`, `tool_ms`, `user_turns`, `turn_ms`, `tokens_cache_write`, `tokens_saved`, `agent_runs`, `plugins`, `cancels` |
+| Event counts | `tools`, `tool_errors`, `commands`, `api_errors`, `counts` |
+| Event state | `build`, `wsl`, `readonly`, `resumed`, `sandbox`, `tty`, `ci`, `signed_in`, `first_run` |
+
+The keys of `counts` are `agent_hosted`, `agent_process`, `mcp_start_failed`, `guardrail_block`, `hook_note`,
+`validator_note`, `skill_validation_failed`, `skill`, `capability`, `stop_identical_rounds` and `empty_retry`.
 
 Empty/default optional fields are omitted; cost is integer micro-USD.
 
@@ -263,13 +285,25 @@ are strings. Local accounting is not part of that wire schema. Events are
 buffered in memory and sent once at exit behind a 2-second timeout — flush can add up to that timeout to exit, and
 failures are only debug-logged.
 
-`complete` and `compact` skip telemetry initialization. WebSocket has no dedicated session-exit event. Start rows also
+A panic ends the program before anything can be sent, so its row is written to `telemetry-crashes.jsonl` in the data
+directory and sent by the next run. At most the 10 newest wait there. A run with telemetry turned off sends nothing
+and deletes the file.
+
+`complete` and `compact` skip telemetry initialization. Tool, command and event counts are kept per session, so a
+process that serves several sessions (the WebSocket server, an ACP agent, an agent hosted in another session's process,
+an interactive run after `/new`) reports each session's own counts and the time since it loaded that session. The
+WebSocket server records a session row when a client closes the session or ends it with a command, and sends it right
+away. On Ctrl+C or SIGTERM it records a row for every session it still holds, closes its MCP servers and sends what is
+buffered before it exits with status 0; a second Ctrl+C or SIGTERM ends it at once with status 130. A session in the
+middle of a turn at that moment is not reported, and neither is what the server counted outside any session, such as
+an MCP server that failed when the server started. Start rows also
 read `CI` (truthy by the same rule as `DO_NOT_TRACK`) and `GITHUB_ACTIONS` (any present Unicode value, including empty);
 these set the `ci` field and do not change session operation.
 
 ```bash
 DO_NOT_TRACK=1 octomind run
 OCTOMIND_TELEMETRY=0 octomind run
+OCTOMIND_TELEMETRY=log octomind run   # print the payload, send nothing
 ```
 
 ## Installation Script

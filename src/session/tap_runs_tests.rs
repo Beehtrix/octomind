@@ -39,7 +39,11 @@ fn id_format_is_stable() {
 	let id = generate_id("developer:general").unwrap();
 	assert!(id.starts_with("tap-developer-general-"));
 	assert!(validate_run_id(&id).is_ok());
-	assert!(id.starts_with("tap-developer-general-run"));
+	assert_eq!(
+		octolib::utils::scoped_id::strip_name(&id),
+		Some("tap-developer-general"),
+		"{id}"
+	);
 }
 
 #[tokio::test]
@@ -223,6 +227,7 @@ async fn find_job_and_live_updates_return_a_snapshot() {
 				cache_read_tokens: 2,
 				cost: 0.25,
 			},
+			Some("sonnet-5-5".to_string()),
 		);
 		// Updates for an unknown id must neither create a job nor touch "live".
 		record_live_action("missing", "ignored".to_string());
@@ -234,6 +239,7 @@ async fn find_job_and_live_updates_return_a_snapshot() {
 				cache_read_tokens: 99,
 				cost: 9.0,
 			},
+			Some("ignored".to_string()),
 		);
 		(find_job("live"), find_job("missing"), list_jobs().len())
 	})
@@ -251,6 +257,7 @@ async fn find_job_and_live_updates_return_a_snapshot() {
 	assert_eq!(usage.output_tokens, 5);
 	assert_eq!(usage.cache_read_tokens, 2);
 	assert_eq!(usage.cost, 0.25);
+	assert_eq!(snapshot.live.model.as_deref(), Some("sonnet-5-5"));
 }
 
 #[tokio::test]
@@ -392,9 +399,10 @@ async fn restored_runs_can_resume_and_a_cut_off_run_hands_back_once() {
 	assert!(resumed, "a restored run resumes like any finished run");
 }
 
+#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tap_run_snapshot_sequence_is_atomic_with_concurrent_emission() {
-	use crate::websocket::protocol::{RunEvent, RunLogMessage};
+	use crate::protocol::{RunEvent, RunLogMessage};
 	let parent = "tap-atomic-snapshot".to_string();
 	let id = "tap-developer-cto-abcdef";
 	crate::session::context::with_session_id(parent.clone(), async {
@@ -444,9 +452,10 @@ async fn tap_run_snapshot_sequence_is_atomic_with_concurrent_emission() {
 	clear_for_session(&parent);
 }
 
+#[cfg(feature = "server")]
 #[tokio::test]
 async fn tap_run_terminal_status_releases_buffer_and_resume_continues_sequence() {
-	use crate::websocket::protocol::{RunEvent, RunLogMessage};
+	use crate::protocol::{RunEvent, RunLogMessage};
 	let parent = "tap-terminal-replay".to_string();
 	let id = "tap-developer-cto-abcdef";
 	crate::session::context::with_session_id(parent.clone(), async {
@@ -510,6 +519,7 @@ async fn tap_run_terminal_status_releases_buffer_and_resume_continues_sequence()
 	clear_for_session(&parent);
 }
 
+#[cfg(feature = "server")]
 #[tokio::test]
 async fn websocket_tap_cancel_keeps_the_stream_running_until_child_exit() {
 	let parent = "tap-cancel-stream-owner".to_string();
@@ -534,10 +544,11 @@ async fn websocket_tap_cancel_keeps_the_stream_running_until_child_exit() {
 	clear_for_session(&parent);
 }
 
+#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_same_id_resume_claims_exactly_one_run() {
+	use crate::protocol::{RunEvent, RunLogMessage};
 	use crate::session::context::with_session_id;
-	use crate::websocket::protocol::{RunEvent, RunLogMessage};
 	let parent = "tap-concurrent-resume".to_string();
 	let id = "tap-developer-cto-abcdef";
 	with_session_id(parent.clone(), async {
@@ -616,6 +627,7 @@ fn run_info(id: &str, status: TapJobStatus, usage_cost: Option<f64>, last_action
 				cache_read_tokens: cost as u64,
 				cost,
 			}),
+			model: None,
 		},
 	}
 }

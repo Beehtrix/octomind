@@ -61,10 +61,10 @@ pub struct ChatCompletionWithValidationParams<'a> {
 	/// Call origin for purpose-based routing (octohub `auto`). Defaults to
 	/// Main; supervisor and compression call sites tag themselves.
 	pub purpose: crate::providers::ModelPurpose,
-	/// Retry a length-cut empty completion (`finish_reason=length`, nothing
-	/// emitted) within the request's own retry budget, with reasoning switched
-	/// off for the retry: the model spent the whole output budget thinking, so
-	/// the same request would do it again, while the same prompt without
+	/// Retry an empty completion that reasoning used up (`finish_reason=length`
+	/// with nothing emitted, or a reply that ended after thinking alone) within
+	/// the request's own retry budget, with reasoning switched off for the
+	/// retry: the same request would do it again, while the same prompt without
 	/// reasoning gets an answer out. Default true — for the agent loop this is
 	/// the only recovery there is. A caller with its own answer to a failed
 	/// call (compression holds the fold for one runway, see
@@ -206,6 +206,17 @@ fn is_empty_completion(
 	content.trim().is_empty() && tool_calls.is_none_or(|c| c.is_empty()) && structured_output.is_none()
 }
 
+/// An empty completion that reasoning used up: cut at the output budget
+/// (`length` on Chat Completions, `max_tokens` on the Messages API that
+/// anthropic and isoquant speak), or ended after thinking alone. Re-sending the same
+/// request tends to repeat it — isoquant's deepseek-v4.1-flash stopped mid-thought
+/// on both attempts of one request — while the request with reasoning off gets
+/// an answer out.
+fn reasoning_consumed_reply(finish_reason: Option<&str>, thinking: Option<&crate::providers::ThinkingBlock>) -> bool {
+	matches!(finish_reason, Some("length") | Some("max_tokens"))
+		|| thinking.is_some_and(|thinking| !thinking.content.trim().is_empty())
+}
+
 /// A successful HTTP response that carried no content, tool calls or structured
 /// output. Typed so callers can tell a length cut apart from a transport-level
 /// flake: `finish_reason == "length"` means the model spent the whole output
@@ -308,6 +319,12 @@ pub async fn chat_completion_with_validation(
 	if !params.tools {
 		chat_params = chat_params.without_tools();
 	}
+	// A request that sends tools is the session's own: only it offers the wait
+	// tool. An internal call (compression) sends none and inherits neither the
+	// tool nor the status of an async result.
+	if params.tools && params.config.mcp.async_yield_seconds > 0 {
+		chat_params = chat_params.with_wait_tool(params.config.mcp.wait_limit());
+	}
 
 	let chat_params = if let Some(schema) = params.schema {
 		chat_params.with_schema(schema)
@@ -347,6 +364,7 @@ pub async fn chat_completion_with_validation(
 					return Err(anyhow::anyhow!("Request cancelled during empty-completion retry"));
 				}
 			}
+			crate::telemetry::record_count(crate::telemetry::Count::EmptyRetry);
 			tokio::time::sleep(std::time::Duration::from_millis(EMPTY_COMPLETION_RETRY_DELAY_MS)).await;
 		}
 		let octolib_params = chat_params
@@ -370,21 +388,21 @@ pub async fn chat_completion_with_validation(
 			attempt + 1,
 			attempts
 		);
-		// A length cut is deterministic for this request: the output budget
-		// was consumed before any content appeared, and re-sending the same
-		// request buys the same result at the same price (measured: a 16k
-		// budget fold retried identically, ~2.7 min and one fold's cost per
-		// attempt, four times in one turn; an agent turn at a 125k context
-		// died the same way after its identical retry). A caller with its own
-		// repair asks to see it at once; otherwise the retry goes out with
-		// reasoning switched off, which is what frees the output budget.
-		if last_finish_reason.as_deref() == Some("length") {
+		// A reply that reasoning used up repeats for this request: a length cut
+		// consumed the output budget before any content appeared (measured: a
+		// 16k budget fold retried identically, ~2.7 min and one fold's cost per
+		// attempt, four times in one turn; an agent turn at a 125k context died
+		// the same way after its identical retry), and a reply that ended after
+		// thinking alone came back the same on its identical retry. A caller with
+		// its own repair asks to see it at once; otherwise the retry goes out
+		// with reasoning switched off, which is what gets an answer out.
+		if reasoning_consumed_reply(last_finish_reason.as_deref(), response.thinking.as_ref()) {
 			if !identical_retry_on_length_cut {
 				break;
 			}
 			if attempt + 1 < attempts {
 				crate::log_info!(
-					"Provider '{}' returned nothing within the output budget (reasoning consumed it) — retrying with reasoning off",
+					"Provider '{}' returned reasoning but no answer — retrying with reasoning off",
 					provider.name()
 				);
 				chat_params.reasoning_effort = Some(crate::config::ReasoningEffortConfig::None);

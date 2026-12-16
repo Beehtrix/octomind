@@ -14,13 +14,13 @@
 
 // WebSocket server implementation
 
-use super::protocol::{
+use super::stream::{SessionStream, StreamSink, Streams};
+use crate::config::Config;
+use crate::protocol::{
 	AckPayload, Attachment, AttachmentKind, CancelMessage, ClientMessage, CloseMessage, CommandInfo, CommandMessage,
 	ElicitationResponseMessage, ServerMessage, SessionMessage, StatusPayload, UserMessage, COMMANDS_CAPABILITY,
 	ELICITATION_CAPABILITY,
 };
-use super::stream::{SessionStream, StreamSink, Streams};
-use crate::config::Config;
 use crate::session::cache_keepalive::{KeepaliveHandle, WaitKind};
 use crate::session::cancellation::{CancelHandle, SessionCancellation};
 use crate::session::chat::session::{
@@ -356,6 +356,21 @@ impl WebSocketServer {
 		self
 	}
 
+	/// One telemetry row for every session still loaded, for the moment the server
+	/// is asked to stop: no client closed them, so nothing else reports them. A
+	/// session a connection held at that moment (in a turn, a command or a close)
+	/// is out of the map and gets no row, and neither does what was counted
+	/// outside any session, such as an MCP server that failed when the server started.
+	pub async fn record_open_sessions(&self) {
+		for (session_id, chat_session) in self.state.sessions.lock().await.iter() {
+			// One request carries only so many rows, and a server can hold more sessions.
+			if crate::telemetry::buffer_is_full() {
+				crate::telemetry::send_buffered().await;
+			}
+			record_session_end(&self.state, session_id, chat_session);
+		}
+	}
+
 	/// Start the WebSocket server
 	pub async fn start(&self) -> Result<()> {
 		let listener = TcpListener::bind(&self.addr).await?;
@@ -614,8 +629,8 @@ impl Drop for RunSubscriptions {
 async fn handle_connection(stream: TcpStream, peer_addr: SocketAddr, server: ServerState) -> Result<()> {
 	// Accept WebSocket connection with compression enabled
 	let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-		.max_message_size(Some(super::protocol::MAX_MESSAGE_BYTES))
-		.max_frame_size(Some(super::protocol::MAX_MESSAGE_BYTES))
+		.max_message_size(Some(crate::protocol::MAX_MESSAGE_BYTES))
+		.max_frame_size(Some(crate::protocol::MAX_MESSAGE_BYTES))
 		.accept_unmasked_frames(false);
 
 	let ws_stream = tokio::time::timeout(
@@ -821,7 +836,7 @@ async fn accept_client_frame(text: &str, ws_sender: &WsSender, peer_addr: Socket
 	if let Err(e) = client_msg.validate() {
 		log_error!("Message validation failed from {}: {}", peer_addr, e);
 		let error = match client_msg {
-			ClientMessage::RunLog(request) => ServerMessage::RunLog(super::protocol::RunLogPayload::error(request, e)),
+			ClientMessage::RunLog(request) => ServerMessage::RunLog(crate::protocol::RunLogPayload::error(request, e)),
 			other => ServerMessage::error_for_request(e, other.request_id().map(ToOwned::to_owned)),
 		};
 		send_message(ws_sender, &error).await?;
@@ -927,10 +942,10 @@ async fn read_while_processing(
 	}
 }
 
-async fn handle_run_log(request: super::protocol::RunLogMessage, sender: &WsSender) -> Result<()> {
+async fn handle_run_log(request: crate::protocol::RunLogMessage, sender: &WsSender) -> Result<()> {
 	let reply = match super::run_events::replay(request.clone()).await {
 		Ok(log) => ServerMessage::RunLog(log),
-		Err(error) => ServerMessage::RunLog(super::protocol::RunLogPayload::error(request, error.to_string())),
+		Err(error) => ServerMessage::RunLog(crate::protocol::RunLogPayload::error(request, error.to_string())),
 	};
 	send_message(sender, &reply).await
 }
@@ -1089,6 +1104,9 @@ async fn handle_close_message(
 			}
 		}
 		crate::plugins::lifecycle::session_ended(&mut chat_session, crate::plugins::lifecycle::REASON_EXIT).await;
+		record_session_end(server, &session_id, &chat_session);
+		// The server may run for weeks and be killed: this row does not wait for exit.
+		tokio::spawn(crate::telemetry::send_buffered());
 	}
 	server.role_configs.lock().await.remove(&session_id);
 	server.residents.lock().unwrap().remove(&session_id);
@@ -1108,6 +1126,23 @@ async fn handle_close_message(
 		),
 	)
 	.await
+}
+
+/// One telemetry row for a session this server stops serving.
+fn record_session_end(server: &ServerState, session_id: &str, chat_session: &ChatSession) {
+	crate::telemetry::record_session(crate::telemetry::SessionEnd {
+		kind: "server",
+		failure: None,
+		spending_stop: chat_session.spending_stop.is_some(),
+		resumed: chat_session.was_resumed,
+		sandbox: server.config.sandbox,
+		mcp_servers: server.config.mcp.servers.len() as u32,
+		info: &chat_session.session.info,
+		scope: crate::telemetry::SessionScope::Served {
+			session_id,
+			since: chat_session.loaded_at,
+		},
+	});
 }
 
 /// Drops the session's scope-keyed state and wakes its monitor, which sees the
@@ -1336,7 +1371,7 @@ fn ensure_session_monitor(server: &ServerState, session_id: &str) {
 					// Notify the client what's about to drive the AI, before we kick off
 					// the API call. Mirrors `display_injected_input` in CLI mode.
 					for inbox_msg in &batch {
-						emit(&ServerMessage::Injected(crate::websocket::protocol::InjectedPayload {
+						emit(&ServerMessage::Injected(crate::protocol::InjectedPayload {
 							source_kind: inbox_msg.source.display_kind().to_string(),
 							source_label: inbox_msg.source.display_label(),
 							content: inbox_msg.content.clone(),
@@ -2086,7 +2121,7 @@ async fn handle_command_message(msg: CommandMessage, ws_sender: &WsSender, serve
 		// If args were provided, process them as a user message immediately after compression.
 		if !args.is_empty() {
 			let instructions = args.join(" ");
-			let user_msg = crate::websocket::protocol::UserMessage {
+			let user_msg = crate::protocol::UserMessage {
 				// The follow-up turn's cost closes this command frame.
 				request_id: msg.request_id.clone(),
 				session_id: session_id.clone(),
@@ -2183,6 +2218,8 @@ async fn handle_command_message(msg: CommandMessage, ws_sender: &WsSender, serve
 				crate::plugins::lifecycle::REASON_EXIT
 			};
 			crate::plugins::lifecycle::session_ended(&mut chat_session, reason).await;
+			record_session_end(server, &session_id, &chat_session);
+			tokio::spawn(crate::telemetry::send_buffered());
 			server.role_configs.lock().await.remove(&session_id);
 			server.residents.lock().unwrap().remove(&session_id);
 			server.streams.close(&session_id);
@@ -2387,7 +2424,7 @@ async fn handle_user_message(msg: UserMessage, ws_sender: &WsSender, server: &Se
 					inbox_msg.source
 				);
 				// Tell the client what's being injected before the AI responds to it.
-				stream.emit(&ServerMessage::Injected(crate::websocket::protocol::InjectedPayload {
+				stream.emit(&ServerMessage::Injected(crate::protocol::InjectedPayload {
 					source_kind: inbox_msg.source.display_kind().to_string(),
 					source_label: inbox_msg.source.display_label(),
 					content: inbox_msg.content.clone(),
@@ -2477,6 +2514,14 @@ async fn handle_user_message(msg: UserMessage, ws_sender: &WsSender, server: &Se
 
 	// Run pipe pre-processing if a matching [[pipe]] is configured.
 	let first_message_processed = !chat_session.session.messages.is_empty();
+	// Skill rules match every user message, as in the CLI loops and the ACP prompt path.
+	crate::mcp::runtime::skill_auto::run_activation(
+		&input,
+		&crate::mcp::get_thread_working_directory(),
+		&mut chat_session,
+		&config_for_role,
+	)
+	.await;
 
 	let processed_input = match run_pipe_if_enabled(&input, &server.role, first_message_processed).await {
 		Ok(input) => input,

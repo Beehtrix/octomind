@@ -18,6 +18,7 @@
 //! add/edit validation arms the tool tests do not reach.
 
 use super::*;
+use crate::directories::test_support::SharedDataDir;
 use serial_test::serial;
 
 const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -38,31 +39,6 @@ fn extract_id(text: &str) -> String {
 	let start = text.find('[').expect("id bracket in add response") + 1;
 	let end = text[start..].find(']').expect("closing bracket") + start;
 	text[start..end].to_string()
-}
-
-/// Point `OCTOMIND_DATA_DIR` at a fresh temp dir for the lifetime of the guard,
-/// restoring the previous value on drop. Sandboxes the session log directory.
-struct TempDataDir {
-	previous: Option<std::ffi::OsString>,
-	_dir: tempfile::TempDir,
-}
-
-impl TempDataDir {
-	fn new() -> Self {
-		let previous = std::env::var_os("OCTOMIND_DATA_DIR");
-		let dir = tempfile::tempdir().expect("create temp data dir");
-		std::env::set_var("OCTOMIND_DATA_DIR", dir.path());
-		Self { previous, _dir: dir }
-	}
-}
-
-impl Drop for TempDataDir {
-	fn drop(&mut self) {
-		match self.previous.take() {
-			Some(old) => std::env::set_var("OCTOMIND_DATA_DIR", old),
-			None => std::env::remove_var("OCTOMIND_DATA_DIR"),
-		}
-	}
 }
 
 /// Drain every entry (time and idle mode) from the CLI-global store so
@@ -118,14 +94,14 @@ async fn test_is_session_idle_walks_every_busy_source() {
 		assert!(is_session_idle(), "clearing taps restores idle");
 
 		// Pending watched shell job keeps the session busy.
-		crate::session::shell_jobs::register_for_session(
+		crate::session::background_jobs::register_for_session(
 			"sched-idle-probe",
 			"test-mcp",
 			"file:///tmp/sched-idle-job",
 			"job",
 		);
 		assert!(!is_session_idle());
-		crate::session::shell_jobs::clear_for_session("sched-idle-probe");
+		crate::session::background_jobs::clear_for_session("sched-idle-probe");
 		assert!(is_session_idle(), "clearing watched jobs restores idle");
 
 		crate::session::inbox::clear_inbox_for_session(&"sched-idle-probe".to_string());
@@ -360,7 +336,7 @@ async fn test_next_schedule_sleep_no_session_arms() {
 #[serial]
 #[tokio::test]
 async fn test_restore_schedule_round_trip_through_session_log() {
-	let _data_dir = TempDataDir::new();
+	let _data_dir = SharedDataDir::new();
 	let session = "sched-restore-roundtrip".to_string();
 
 	let entries = vec![

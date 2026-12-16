@@ -93,7 +93,9 @@ pub async fn run_hooks(
 			let result_text_clone = result_text.clone();
 			let capability_clone = capability.clone();
 
-			tasks.push(tokio::spawn(async move {
+			// Under the session's id, so what the task prints goes where the session's output goes.
+			tasks.push(tokio::spawn(crate::session::context::with_session_id(
+				session_id.clone(),
 				run_one_hook(
 					script,
 					snapshot,
@@ -102,14 +104,14 @@ pub async fn run_hooks(
 					capability_clone,
 					result_text_clone,
 					success,
-				)
-				.await
-			}));
+				),
+			)));
 		}
 	}
 
 	let outputs = futures::future::join_all(tasks).await;
 	for out in outputs.into_iter().flatten().flatten() {
+		crate::telemetry::record_count(crate::telemetry::Count::HookNote);
 		crate::session::inbox::push_inbox_message_for_session(session_id, out);
 	}
 }
@@ -322,9 +324,11 @@ pub async fn run_turn_validators(session_id: &SessionId, role: &str, assistant_t
 		let role = role.to_string();
 		let assistant_text = assistant_text.to_string();
 
-		tasks.push(tokio::spawn(async move {
-			run_one_validator(name, snapshot, workdir, role, assistant_text, triggered_by).await
-		}));
+		// Under the session's id, as a hook's task is.
+		tasks.push(tokio::spawn(crate::session::context::with_session_id(
+			session_id.clone(),
+			run_one_validator(name, snapshot, workdir, role, assistant_text, triggered_by),
+		)));
 		advanced.push(v.name.clone());
 	}
 
@@ -337,6 +341,7 @@ pub async fn run_turn_validators(session_id: &SessionId, role: &str, assistant_t
 
 	let outputs = futures::future::join_all(tasks).await;
 	for out in outputs.into_iter().flatten().flatten() {
+		crate::telemetry::record_count(crate::telemetry::Count::ValidatorNote);
 		crate::session::inbox::push_inbox_message_for_session(session_id, out);
 	}
 }

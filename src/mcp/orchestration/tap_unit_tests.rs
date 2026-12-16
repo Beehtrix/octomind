@@ -18,6 +18,7 @@
 //! matched to an agent installed in a temp tap.
 
 use super::*;
+use crate::directories::test_support::SharedDataDir;
 use serial_test::serial;
 
 fn tap_call(params: serde_json::Value) -> McpToolCall {
@@ -59,36 +60,6 @@ fn unit_config() -> Config {
 		toml::from_str(include_str!("../../../config-templates/default.toml")).expect("parse default config template");
 	config.build_role_map();
 	config
-}
-
-/// Point `OCTOMIND_DATA_DIR` at a fresh temp dir for the lifetime of the guard,
-/// restoring the previous value on drop. `get_octomind_data_dir()` reads the
-/// env var on every call, so this fully sandboxes tap discovery.
-struct TempDataDir {
-	previous: Option<std::ffi::OsString>,
-	dir: tempfile::TempDir,
-}
-
-impl TempDataDir {
-	fn new() -> Self {
-		let previous = std::env::var_os("OCTOMIND_DATA_DIR");
-		let dir = tempfile::tempdir().expect("create temp data dir");
-		std::env::set_var("OCTOMIND_DATA_DIR", dir.path());
-		Self { previous, dir }
-	}
-
-	fn path(&self) -> &std::path::Path {
-		self.dir.path()
-	}
-}
-
-impl Drop for TempDataDir {
-	fn drop(&mut self) {
-		match self.previous.take() {
-			Some(old) => std::env::set_var("OCTOMIND_DATA_DIR", old),
-			None => std::env::remove_var("OCTOMIND_DATA_DIR"),
-		}
-	}
 }
 
 /// Install one agent in the default tap of `data_dir`.
@@ -146,7 +117,7 @@ fn schema_documents_every_parameter() {
 		.get("properties")
 		.and_then(|p| p.as_object())
 		.expect("properties object");
-	for key in ["prompt", "role", "session", "workdir"] {
+	for key in ["prompt", "role", "session", "workdir", "model", "effort"] {
 		let prop = props.get(key).unwrap_or_else(|| panic!("{key} missing"));
 		assert_eq!(prop.get("type").and_then(|t| t.as_str()), Some("string"), "{key} type");
 		assert!(
@@ -162,6 +133,16 @@ fn schema_documents_every_parameter() {
 		function.parameters.get("required").and_then(|r| r.as_array()),
 		Some(&vec![json!("action")])
 	);
+}
+
+#[test]
+fn schema_allows_the_requested_role_without_prior_discovery() {
+	let function = get_tap_function();
+	assert!(function.description.contains("even if Tap has never listed it"));
+	let role = function.parameters["properties"]["role"]["description"]
+		.as_str()
+		.unwrap();
+	assert!(role.contains("no prior lookup required"));
 }
 
 #[test]
@@ -326,11 +307,12 @@ fn format_job_info_maps_remaining_status_variants() {
 }
 
 #[test]
+#[serial_test::serial]
 fn generate_id_formats_role_slug_with_scoped_sequence() {
+	let _data = crate::directories::test_support::SharedDataDir::new();
 	let id = tap_runs::generate_id("Developer:General").unwrap();
 	assert!(id.starts_with("tap-developer-"), "id: {id}");
-	let suffix = id.rsplit('-').next().expect("suffix");
-	assert!(suffix.strip_prefix("run").unwrap().parse::<u64>().unwrap() > 0);
+	assert!(octolib::utils::scoped_id::strip_name(&id).is_some(), "id: {id}");
 	assert_ne!(
 		tap_runs::generate_id("developer:general").unwrap(),
 		tap_runs::generate_id("developer:general").unwrap()
@@ -363,7 +345,7 @@ async fn wait_terminal_status(id: &str) -> TapJobStatus {
 #[tokio::test]
 #[serial]
 async fn run_fresh_registers_job_and_reports_started_payload() {
-	let guard = TempDataDir::new();
+	let guard = SharedDataDir::new();
 	install_rust_agent(guard.path());
 	let session_id = "__tapunit_fresh".to_string();
 	let out = crate::session::context::with_session_id(session_id.clone(), async {
@@ -437,7 +419,7 @@ async fn run_resume_restarts_a_finished_job_with_its_original_role() {
 #[tokio::test]
 #[serial]
 async fn run_without_workdir_defaults_to_thread_working_directory() {
-	let guard = TempDataDir::new();
+	let guard = SharedDataDir::new();
 	install_rust_agent(guard.path());
 	let session_id = "__tapunit_cwd_default".to_string();
 	let (out, expected) = crate::session::context::with_session_id(session_id.clone(), async {
@@ -477,7 +459,7 @@ async fn run_outside_session_scope_still_starts_and_reports() {
 	// background turn executes on the bare future (no with_session_id
 	// wrapper). The child is the test binary, which rejects `--name` and
 	// exits immediately, so nothing outlives the test.
-	let guard = TempDataDir::new();
+	let guard = SharedDataDir::new();
 	install_rust_agent(guard.path());
 	let out = execute_tap_command(
 		&tap_call(json!({
@@ -504,7 +486,7 @@ const FOREIGN_TASK: &str = "Plan a three-day vegetarian menu for a family of fou
 #[tokio::test]
 #[serial]
 async fn run_with_an_unrelated_task_starts_nothing_and_names_the_closest_agents() {
-	let guard = TempDataDir::new();
+	let guard = SharedDataDir::new();
 	install_rust_agent(guard.path());
 	let session_id = "__tapunit_no_match".to_string();
 	let (out, runs) = crate::session::context::with_session_id(session_id.clone(), async {
@@ -528,20 +510,74 @@ async fn run_with_an_unrelated_task_starts_nothing_and_names_the_closest_agents(
 		content.starts_with("No agent was matched to this task."),
 		"content: {content}"
 	);
-	// The name the caller may pass back as `role`, with what that agent does.
+	// A suggestion is diagnostic; it neither authorizes a guess nor rules out an explicit request.
 	assert!(
 		content
 			.contains("- developer — Rust build debugger. Debugs a failing Rust build and fixes the compile errors."),
 		"content: {content}"
 	);
-	assert!(content.contains("with `role` set to its name"), "content: {content}");
+	assert!(
+		content.contains("call `run` with that exact `role`"),
+		"content: {content}"
+	);
+	assert!(content.contains("do not guess"), "content: {content}");
 	assert_eq!(runs, 0);
 }
 
 #[tokio::test]
 #[serial]
+async fn owned_skill_rescues_a_route_but_an_unreachable_tie_blocks_it() {
+	let guard = SharedDataDir::new();
+	install_rust_agent(guard.path());
+	install_unit_agent(
+		guard.path(),
+		"foreign",
+		"Rust build debugger",
+		"Debugs a failing Rust build and fixes the compile errors.",
+	);
+	let root = guard.path().join("taps/muvon/octomind-tap");
+	let install_skill = |owner: &str| {
+		let dir = root.join("agents").join(owner).join("skills/menu-planning");
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(
+			dir.join("SKILL.md"),
+			"---\nname: menu-planning\ntitle: Plan a three-day vegetarian menu\ndescription: For a family of four\n---\nMenu planning.\n",
+		)
+		.unwrap();
+	};
+	install_skill("developer");
+	let caller = Arc::new(crate::agent::manifest::Manifest {
+		tag: "lead".to_string(),
+		root: root.clone(),
+		raw: "# Title: Build lead\n# Description: Coordinates compilers.\n# Uses: developer\n[[roles]]\n".to_string(),
+	});
+	let mut config = unit_config();
+	config.tap_manifest = Some(caller.clone());
+	let sid = "__tapunit_skill_rescue".to_string();
+	crate::session::context::set_session_role(&sid, &caller.tag);
+	let (winner, blocked) = crate::session::context::with_session_id(sid.clone(), async {
+		let brief = "Plan a three-day vegetarian menu. For a family of four";
+		let winner = super::super::tap_route::route_task(brief, None, &config).await;
+		install_skill("foreign");
+		let blocked = super::super::tap_route::route_task(brief, None, &config).await;
+		(winner, blocked)
+	})
+	.await;
+	crate::session::context::clear_session_role(&sid);
+	assert_eq!(
+		winner.unwrap_or_else(|error| panic!("{error}")).manifest.tag,
+		"developer"
+	);
+	let error = blocked.err().expect("an unreachable tie must block the rescue");
+	assert!(error.starts_with("No agent was matched to this task."));
+	assert!(error.contains("- developer"));
+	assert!(!error.contains("- foreign"));
+}
+
+#[tokio::test]
+#[serial]
 async fn run_with_role_starts_that_agent_for_a_task_matching_refuses() {
-	let guard = TempDataDir::new();
+	let guard = SharedDataDir::new();
 	install_rust_agent(guard.path());
 	install_unit_agent(
 		guard.path(),
@@ -585,7 +621,7 @@ async fn run_with_role_starts_that_agent_for_a_task_matching_refuses() {
 #[tokio::test]
 #[serial]
 async fn run_with_a_role_outside_reach_starts_nothing_and_names_the_closest_agents() {
-	let guard = TempDataDir::new();
+	let guard = SharedDataDir::new();
 	install_rust_agent(guard.path());
 	let session_id = "__tapunit_unknown_role".to_string();
 	let (out, runs) = crate::session::context::with_session_id(session_id.clone(), async {
@@ -618,7 +654,7 @@ async fn run_with_a_role_outside_reach_starts_nothing_and_names_the_closest_agen
 #[tokio::test]
 #[serial]
 async fn run_reports_tap_enumeration_failures() {
-	let guard = TempDataDir::new();
+	let guard = SharedDataDir::new();
 	// A malformed taps.toml breaks tap loading; run must surface the
 	// enumeration failure instead of reporting that no agent fits.
 	std::fs::write(guard.path().join("taps.toml"), "not [valid toml").expect("write malformed taps.toml");
@@ -641,7 +677,7 @@ async fn run_reports_tap_enumeration_failures() {
 #[tokio::test]
 #[serial]
 async fn workflow_name_without_input_shows_definition_and_runs_nothing() {
-	let guard = TempDataDir::new();
+	let guard = SharedDataDir::new();
 	// Pre-create the default tap dir so `load_taps` never tries to clone it.
 	let wf_dir = guard
 		.path()
@@ -679,7 +715,7 @@ async fn workflow_name_without_input_shows_definition_and_runs_nothing() {
 async fn cross_workspace_tap_does_not_open_the_parent_log() {
 	use crate::session::delegation_context::DISPATCH;
 
-	let guard = TempDataDir::new();
+	let guard = SharedDataDir::new();
 	install_rust_agent(guard.path());
 	let parent = tempfile::tempdir().unwrap();
 	let other = tempfile::tempdir().unwrap();
@@ -717,6 +753,48 @@ async fn cross_workspace_tap_does_not_open_the_parent_log() {
 fn the_schema_declares_readonly_as_a_boolean() {
 	let function = get_tap_function();
 	assert_eq!(function.parameters["properties"]["readonly"]["type"], "boolean");
+}
+
+#[tokio::test]
+async fn run_rejects_invalid_model_before_resolving_a_role_or_session() {
+	let config = unit_config();
+	for bad in [json!(1), json!(null), json!(" "), json!("missing-provider:override")] {
+		let call = tap_call(json!({"action":"run","session":"unknown","prompt":"continue","model":bad}));
+		let result = execute_tap_command(&call, &config).await.unwrap();
+		assert!(result.is_error());
+		assert!(
+			result.extract_content().contains("model"),
+			"{}",
+			result.extract_content()
+		);
+	}
+}
+
+#[test]
+fn effort_lists_every_level_the_run_accepts() {
+	let levels: Vec<&str> = crate::config::ReasoningEffortConfig::ALL
+		.iter()
+		.map(|e| e.as_str())
+		.collect();
+	assert_eq!(
+		get_tap_function().parameters["properties"]["effort"]["enum"],
+		json!(levels)
+	);
+}
+
+#[tokio::test]
+async fn run_rejects_invalid_effort_before_resolving_a_role_or_session() {
+	let config = unit_config();
+	for bad in [json!(1), json!(null), json!(" "), json!("extreme")] {
+		let call = tap_call(json!({"action":"run","session":"unknown","prompt":"continue","effort":bad}));
+		let result = execute_tap_command(&call, &config).await.unwrap();
+		assert!(result.is_error());
+		assert!(
+			result.extract_content().contains("effort"),
+			"{}",
+			result.extract_content()
+		);
+	}
 }
 
 #[tokio::test]
@@ -763,7 +841,7 @@ async fn read_only_cannot_be_asked_of_a_run_that_started_writable() {
 #[tokio::test]
 #[serial]
 async fn authored_role_is_private_but_its_run_resumes_the_selected_manifest() {
-	let data = TempDataDir::new();
+	let data = SharedDataDir::new();
 	install_rust_agent(data.path());
 	let config = unit_config();
 	let session = "tap-author-owner".to_owned();
@@ -862,4 +940,125 @@ async fn authored_role_is_private_but_its_run_resumes_the_selected_manifest() {
 		.unwrap()
 		.0;
 	assert!(guessed.is_error());
+}
+
+#[tokio::test]
+async fn a_failed_workflow_reports_failure_and_banks_no_spend() {
+	// A bank of its own: the process-wide one is shared with every other test,
+	// so draining it would both see their spend and take it from them.
+	crate::session::external_spend::isolated(async {
+		crate::session::context::with_session_id("wf-failure".to_string(), async {
+			crate::session::external_spend::take();
+			let (status, content) = workflow_handback(
+				"digest",
+				"tap-workflow-digest-000002",
+				Some(Err(anyhow::anyhow!("step 2 exited with code 1"))),
+			);
+			assert_eq!(status, TapJobStatus::Failed);
+			assert!(
+				content.contains("failed") && content.contains("code 1"),
+				"got: {content}"
+			);
+			assert_eq!(
+				crate::session::external_spend::take(),
+				0.0,
+				"a workflow that failed banked nothing through the handback"
+			);
+		})
+		.await;
+	})
+	.await;
+}
+
+#[tokio::test]
+#[serial]
+async fn workflow_without_a_name_lists_the_installed_ones_and_runs_nothing() {
+	let guard = SharedDataDir::new();
+	// What the listing enumerates: a workflow in the built-in tap's clone.
+	let wf_dir = guard
+		.path()
+		.join("taps")
+		.join("muvon")
+		.join("octomind-tap")
+		.join("workflows");
+	std::fs::create_dir_all(&wf_dir).expect("workflows dir");
+	std::fs::write(
+		wf_dir.join("list-probe.toml"),
+		"description = \"Summarize a changelog\"\n[[steps]]\nname = \"s\"\nrole = \"developer\"\nprompt = \"Summarize:\\n{{input}}\"\n",
+	)
+	.expect("write workflow");
+	let session_id = "__tapunit_workflow_list".to_string();
+
+	let (out, jobs) = crate::session::context::with_session_id(session_id.clone(), async {
+		let out = execute_tap_command(&tap_call(json!({"action": "workflow"})), &unit_config())
+			.await
+			.expect("dispatch");
+		(out, tap_runs::list_jobs().len())
+	})
+	.await;
+	tap_runs::clear_for_session(&session_id);
+
+	assert!(!out.is_error(), "content: {}", out.extract_content());
+	let payload: serde_json::Value = serde_json::from_str(&out.extract_content()).expect("list payload is JSON");
+	let listed = payload["workflows"].as_array().expect("workflows is a list");
+	let probe = listed
+		.iter()
+		.find(|entry| entry["name"] == "list-probe")
+		.unwrap_or_else(|| panic!("the installed workflow is listed: {payload}"));
+	assert_eq!(probe["description"], "Summarize a changelog");
+	assert_eq!(probe["source_tap"], "muvon/tap");
+	assert_eq!(
+		payload["count"].as_u64(),
+		Some(1),
+		"the sandbox tap clone holds exactly one workflow"
+	);
+	assert!(
+		payload["usage"].as_str().unwrap_or_default().contains("name="),
+		"the answer must say how to run one: {payload}"
+	);
+	assert_eq!(jobs, 0, "listing must not start anything");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_readonly_run_reports_its_mode_in_the_started_payload() {
+	let guard = SharedDataDir::new();
+	install_rust_agent(guard.path());
+	let session_id = "__tapunit_readonly".to_string();
+
+	// A named role answers routing without the embedding model.
+	let out = crate::session::context::with_session_id(session_id.clone(), async {
+		execute_tap_command(
+			&tap_call(json!({
+				"action": "run",
+				"prompt": RUST_TASK,
+				"role": "developer",
+				"workdir": "/tmp",
+				"readonly": true,
+			})),
+			&unit_config(),
+		)
+		.await
+		.expect("dispatch")
+	})
+	.await;
+
+	assert!(!out.is_error(), "content: {}", out.extract_content());
+	let payload: serde_json::Value = serde_json::from_str(&out.extract_content()).expect("started payload is JSON");
+	assert_eq!(payload["readonly"], json!(true));
+	let id = payload["id"].as_str().expect("id").to_string();
+	// The payload and the job must agree: `--readonly` is what the child reads.
+	let job = crate::session::context::with_session_id(session_id.clone(), async { tap_runs::find_job(&id) }).await;
+	assert!(
+		job.as_ref().is_some_and(|job| job.mode.readonly),
+		"the registered job carries the read-only mode: {job:?}"
+	);
+
+	let status =
+		crate::session::context::with_session_id(session_id.clone(), async { wait_terminal_status(&id).await }).await;
+	assert!(
+		matches!(status, TapJobStatus::Failed | TapJobStatus::Cancelled),
+		"status: {status:?}"
+	);
+	tap_runs::clear_for_session(&session_id);
 }
